@@ -1,5 +1,7 @@
 """Exact native catalogs and effective readback, never provider-label inference."""
 import json
+import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -203,3 +205,48 @@ def test_unenrolled_hermes_profile_refused_even_with_positive_catalog_evidence(p
     row = catalog(provider, HERMES_PROFILE_MODES)
     row["modes"][2]["isUnattended"] = True
     assert y.plan_unattended_config(provider, row, controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"
+
+
+NODE = shutil.which("node")
+# Single documented divergence: PR #1472 added `hermes: "full-access"` to bin/paseo_yolo.py
+# for same-provider Hermes lead self-handoff, while plugins/ade-yolo/server/yolo-lib.mjs
+# intentionally omits `hermes` (yolo-lib.test.mjs asserts it refuses). Every other key and
+# mode ID must match exactly.
+PYTHON_ONLY_YOLO_MODES: dict[str, str] = {"hermes": "full-access"}
+
+
+def _plugin_yolo_by_provider() -> dict[str, dict[str, str]]:
+    script = 'import { YOLO_BY_PROVIDER } from "./server/yolo-lib.mjs"; console.log(JSON.stringify(YOLO_BY_PROVIDER));'
+    result = subprocess.run(
+        [NODE, "--input-type=module", "-e", script],
+        cwd=REPO_ROOT / "plugins" / "ade-yolo",
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.skipif(NODE is None, reason="Node is not installed")
+def test_yolo_mode_by_provider_matches_plugin_table():
+    raw = _plugin_yolo_by_provider()
+    assert isinstance(raw, dict) and raw
+    plugin_modes = {}
+    for provider, entry in raw.items():
+        assert isinstance(entry, dict)
+        mode_id = entry.get("modeId")
+        assert isinstance(mode_id, str) and mode_id, f"missing modeId for {provider!r}: {entry!r}"
+        plugin_modes[provider] = mode_id
+    overlap = sorted(set(plugin_modes) & set(PYTHON_ONLY_YOLO_MODES))
+    assert not overlap, f"update PYTHON_ONLY_YOLO_MODES now that plugin includes {overlap}"
+    assert y.YOLO_MODE_BY_PROVIDER == {**plugin_modes, **PYTHON_ONLY_YOLO_MODES}
+
+
+def test_claude_mcp_chrome_devtools_stays_refused_by_paseo_yolo():
+    provider = "claude-mcp-chrome-devtools"
+    assert provider not in y.YOLO_MODE_BY_PROVIDER
+    assert y.yolo_mode(provider) is None
+    assert y.plan_unattended_config(provider, catalog(provider, ["auto", "bypassPermissions"]))["status"] == "unavailable"
+    labels = {"provider": provider, "enabled": "Enabled", "status": "available", "modes": "Default, Bypass"}
+    assert y.plan_launch_config(provider, labels)["status"] == "unavailable"
+    with pytest.raises(y.ModeUnavailable):
+        y.resolve_launch_mode(f"{provider}/sonnet")

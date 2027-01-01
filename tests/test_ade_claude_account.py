@@ -418,3 +418,74 @@ def test_guard_inode_check_catches_an_alias_that_realpath_cannot_resolve(tmp_pat
     assert A._is_default_login_dir(str(alias / ".claude" / "x"), real_home) is True
     assert A._is_default_login_dir(str(alias), real_home) is True
     assert A._is_default_login_dir(str(alias / "other"), real_home) is False
+
+
+def test_cli_status_warns_when_provider_missing_from_ade_yolo_without_failing_ready(tmp_path):
+    """Queue 151 (3): missing ade-yolo table entry emits an advisory warning without failing readiness."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text('{"hooks": {}}')
+    (home / ".claude" / "CLAUDE.md").write_text("rules")
+    d = home / ".claude-accounts" / "extra"
+    d.parent.mkdir(mode=0o700)
+    d.parent.chmod(0o700)
+    d.mkdir(mode=0o700)
+    d.chmod(0o700)
+    (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "extra@example.org"}}))
+    (d / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {}}))
+    acct = A.Account("extra", "extra@example.org", str(d), "claude-extra", "Claude (Extra)")
+    A.prepare(acct, home)
+    (home / ".paseo").mkdir(mode=0o700)
+    (home / ".paseo" / "config.json").write_text(json.dumps({"agents": {"providers": {"claude-extra": A.provider_entry(acct)}}}))
+    cfg = _toml(tmp_path, id="extra", email="extra@example.org", config_dir=str(d), paseo_provider="claude-extra",
+                label="Claude (Extra)")
+    expected = ["bin/paseo_yolo.py:YOLO_MODE_BY_PROVIDER", "plugins/ade-yolo/server/yolo-lib.mjs:YOLO_BY_PROVIDER"]
+
+    text_run = _cli("status", "--config", str(cfg), home=home)
+    assert text_run.returncode == 0, text_run.stdout + text_run.stderr
+    assert "extra: ready" in text_run.stdout
+    assert f"warning (ade-yolo): provider 'claude-extra' missing from {', '.join(expected)}" in text_run.stdout
+
+    json_run = _cli("status", "--config", str(cfg), "--json", home=home)
+    assert json_run.returncode == 0, json_run.stdout + json_run.stderr
+    rows = json.loads(json_run.stdout)
+    assert rows[0]["ready"] is True and rows[0]["ade_yolo_missing"] == expected
+
+
+def test_cli_status_has_no_ade_yolo_warning_for_claude_mit(tmp_path):
+    cfg = _toml(tmp_path, config_dir=str(tmp_path / "missing"))
+    text_run = _cli("status", "--config", str(cfg), home=tmp_path)
+    assert text_run.returncode == 1
+    assert "warning (ade-yolo):" not in text_run.stdout
+    json_run = _cli("status", "--config", str(cfg), "--json", home=tmp_path)
+    assert json_run.returncode == 1
+    assert json.loads(json_run.stdout)[0]["ade_yolo_missing"] == []
+
+
+def test_missing_yolo_tables_handles_partial_and_unreadable_plugin_table(tmp_path):
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    spec = spec_from_file_location("ade_claude_account_cli", CLI, loader=SourceFileLoader("ade_claude_account_cli", str(CLI)))
+    assert spec is not None and spec.loader is not None
+    cli_mod = module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+
+    yolo_lib = tmp_path / "yolo-lib.mjs"
+    yolo_lib.write_text(
+        'export const YOLO_BY_PROVIDER = {\n'
+        '  // ignored comment\n'
+        '  claude: { modeId: "bypassPermissions" },\n'
+        '  "claude-mit": { modeId: "bypassPermissions" }, // inline comment\n'
+        "  'claude-single': {\n"
+        '    modeId: "bypassPermissions",\n'
+        '  },\n'
+        '};\n'
+    )
+    assert cli_mod._ade_yolo_providers(yolo_lib) == {"claude", "claude-mit", "claude-single"}
+    assert cli_mod._missing_yolo_tables("claude-single", yolo_lib=yolo_lib) == [
+        "bin/paseo_yolo.py:YOLO_MODE_BY_PROVIDER"
+    ]
+    assert cli_mod._missing_yolo_tables("claude-mit", yolo_lib=tmp_path / "missing.mjs") == [
+        "plugins/ade-yolo/server/yolo-lib.mjs:YOLO_BY_PROVIDER (unreadable)"
+    ]

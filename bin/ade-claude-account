@@ -18,12 +18,51 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_claude_account as A  # noqa: E402
+import paseo_yolo as Y  # noqa: E402
+
+YOLO_LIB = A.REPO / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+_YOLO_BLOCK_RE = re.compile(r"export\s+const\s+YOLO_BY_PROVIDER\s*=\s*\{(.*?)^\s*\};", re.S | re.M)
+_YOLO_KEY_RE = re.compile(r"""^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:\s*\{""")
+
+
+def _ade_yolo_providers(yolo_lib: Path = YOLO_LIB) -> set[str] | None:
+    """Provider IDs declared in YOLO_BY_PROVIDER inside yolo-lib.mjs, or None if unreadable."""
+    try:
+        text = yolo_lib.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    block = _YOLO_BLOCK_RE.search(text)
+    if not block:
+        return None
+    ids: set[str] = set()
+    for raw in block.group(1).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("//"):
+            continue
+        match = _YOLO_KEY_RE.match(line)
+        if match:
+            ids.add(next(g for g in match.groups() if g is not None))
+    return ids
+
+
+def _missing_yolo_tables(provider: str, *, yolo_lib: Path = YOLO_LIB) -> list[str]:
+    """Return ade-yolo table locations lacking *provider* (advisory warning only)."""
+    missing: list[str] = []
+    if provider not in Y.YOLO_MODE_BY_PROVIDER:
+        missing.append("bin/paseo_yolo.py:YOLO_MODE_BY_PROVIDER")
+    plugin_ids = _ade_yolo_providers(yolo_lib)
+    if plugin_ids is None:
+        missing.append("plugins/ade-yolo/server/yolo-lib.mjs:YOLO_BY_PROVIDER (unreadable)")
+    elif provider not in plugin_ids:
+        missing.append("plugins/ade-yolo/server/yolo-lib.mjs:YOLO_BY_PROVIDER")
+    return missing
 
 
 def _pick(accounts: list[A.Account], wanted: str | None) -> list[A.Account]:
@@ -64,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         print(shlex.join(A.login_command(chosen[0])))
         return 0
-    rows = [A.status_row(a) for a in chosen]
+    rows = [{**A.status_row(a), "ade_yolo_missing": _missing_yolo_tables(a.paseo_provider)} for a in chosen]
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
@@ -74,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
             missing = [n for n, ok in r["optional_links"].items() if not ok]
             if missing:
                 print(f"  not linked (advisory): {', '.join(missing)}")
+            if r["ade_yolo_missing"]:
+                print(f"  warning (ade-yolo): provider {r['paseo_provider']!r} missing from {', '.join(r['ade_yolo_missing'])} "
+                      "(docs/claude-account-profiles.md section E; Paseo will refuse ordinary launches)")
             if failed:
                 print(f"  failing: {', '.join(failed)}")
             if r["next"]:
