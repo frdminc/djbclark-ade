@@ -1,0 +1,2 @@
+### Added
+- `docs/ci-sharding-proposal.md`: added the design proposal for duration-balanced Linux `pytest` sharding (`#1269`) with a fresh 2026-12-19 public `test.yml` timing study separating queue wait, setup overhead, active pytest time, failures, cancellations, and short-circuits (`#1270`), verified prior art and GitHub Actions matrix/aggregate-gate semantics, an isolated benchmark protocol, risk analysis, and small-PR rollout/rollback plan (doc-only; no workflow or ruleset changes) (#1693)
