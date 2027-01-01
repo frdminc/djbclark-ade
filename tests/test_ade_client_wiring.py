@@ -969,15 +969,15 @@ def test_claude_json_parsed_once_and_concurrent_corruption_fails_closed(tmp_path
     good_home(tmp_path)
     claude_json = tmp_path / ".claude.json"
     reads = 0
-    real_read_text = Path.read_text
+    real_read = cw._read_text_nofollow
 
-    def counting_read_text(self, *a, **kw):
+    def counting_read(path, *a, **kw):
         nonlocal reads
-        if self == claude_json:
+        if path == claude_json:
             reads += 1
-        return real_read_text(self, *a, **kw)
+        return real_read(path, *a, **kw)
 
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    monkeypatch.setattr(cw, "_read_text_nofollow", counting_read)
     got = mcp(tmp_path, roster)
     assert reads == 1
     assert got["claude/firecrawl"][0] == "ok"
@@ -1201,3 +1201,750 @@ def test_computer_name_mismatch_with_local_hermes_or_loopback_warns(tmp_path):
     assert "ADE_LOCAL_HOST=bigmac" in rows_local_hermes["codex/hermes"][1]
 
 
+
+
+# ---- Batch 69 hardening tests ---------------------------------------------------
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _FloatSub(float):
+    pass
+
+
+def test_json_preparse_gate_blocks_bombs_with_zero_loads(monkeypatch):
+    calls = 0
+    real_loads = json.loads
+
+    def counting_loads(*a, **kw):
+        nonlocal calls
+        calls += 1
+        return real_loads(*a, **kw)
+
+    monkeypatch.setattr(cw.json, "loads", counting_loads)
+    bomb_50k_arr = "[" + "0," * 50_000 + "0]"
+    bomb_50k_esc = '["' + "\\n" * 50_000 + '"]'
+    depth_200_arr = "[" * 200 + "0" + "]" * 200
+    depth_200_obj = '{"a":' * 200 + "0" + "}" * 200
+    d4301_int = "1" * 4301
+    d4301_frac = "1." + "0" * 4301
+    surrogate_hi = '"\\ud800"'
+    surrogate_lo = '"\\udc00"'
+    surrogate_pair_bad = '"\\ud800\\u0041"'
+    surrogate_raw = '"\ud800"'
+    oversized = '"' + "a" * (cw.MAX_JSON_BYTES + 1) + '"'
+    for payload in (
+        bomb_50k_arr,
+        bomb_50k_esc,
+        depth_200_arr,
+        depth_200_obj,
+        d4301_int,
+        d4301_frac,
+        surrogate_hi,
+        surrogate_lo,
+        surrogate_pair_bad,
+        surrogate_raw,
+        oversized,
+        '{"a": NaN}',
+        '{"a": Infinity}',
+        '{"a": -Infinity}',
+        "1e9999999",
+        "",
+        "   ",
+        "{} trailing",
+        "[}",
+        '"unterminated',
+    ):
+        with pytest.raises(ValueError):
+            cw._loads_json_strict(payload)
+    assert calls == 0
+
+    # Valid surrogate pair and strict duplicate-key / non-finite-float checks
+    assert cw._loads_json_strict('"\\ud83d\\ude00"') == "\U0001f600"
+    assert calls == 1
+    for bad in (
+        '{"a": 1, "a": 2}',
+        '{"a": 1, "\\u0061": 2}',
+        '{"x": 1e400}',
+        '{"x": -1e400}',
+    ):
+        with pytest.raises(ValueError):
+            cw._loads_json_strict(bad)
+
+
+def test_json_loaders_use_strict_gate(tmp_path, roster):
+    good_home(tmp_path)
+    (tmp_path / ".claude.json").write_text('{"mcpServers": {}, "mcpServers": {}}', encoding="utf-8")
+    (tmp_path / ".claude" / "settings.json").write_text('{"deniedMcpServers": [], "\\u0064eniedMcpServers": []}', encoding="utf-8")
+    (tmp_path / ".cursor" / "mcp.json").write_text("[" * 200 + "0" + "]" * 200, encoding="utf-8")
+    got = mcp(tmp_path, roster)
+    assert got["claude/*"][0] == "error"
+    assert got["cursor-agent/*"][0] == "error"
+    # Verify settings.json duplicate key also errors when .claude.json is valid
+    write_claude(tmp_path, {})
+    (tmp_path / ".claude" / "settings.json").write_text('{"deniedMcpServers": [], "\\u0064eniedMcpServers": []}', encoding="utf-8")
+    assert mcp(tmp_path, roster)["claude/bezalel"][0] == "error"
+
+
+@needs_yaml
+def test_strict_yaml_rejects_dangerous_constructs_and_allows_valid_config(tmp_path, roster):
+    bad_payloads = [
+        "a: &x 1\nb: 2\n",
+        "a: &a [x, x]\nb: &b [*a, *a]\nc: &c [*b, *b]\nd: [*c, *c]\n",
+        "base: {k: 1}\nsub: {<<: {k: 2}}\n",
+        "a: 1\na: 2\n",
+        "true: 1\n1: 2\n",
+        "1: a\n1.0: b\n",
+        "x: .nan\n",
+        "x: .NAN\n",
+        "x: .inf\n",
+        "x: +.inf\n",
+        "x: -.inf\n",
+        "x: 1.0e+500\n",
+        "x: !!int true\n",
+        "x: !!int yes\n",
+        "x: !!bool 1\n",
+        "x: !!bool 0\n",
+        "x: yes\n",
+        "x: " + "1" * 4301 + "\n",
+        "[" * 65 + "0" + "]" * 65,
+        "[" * 200 + "0" + "]" * 200,
+        "a: 1\n---\nb: 2\n",
+        "x: !!binary dGVzdA==\n",
+        "x: !custom foo\n",
+        "a: " + ("x" * (cw.MAX_YAML_BYTES + 1)) + "\n",
+    ]
+    for payload in bad_payloads:
+        with pytest.raises((ValueError, cw._StrictYamlError)):
+            cw._loads_yaml_strict(payload)
+
+    # Error surfaced through observe_mcp as YAMLError without leaking content
+    good_home(tmp_path)
+    write_hermes(tmp_path, "secret: &s EXPOSED_YAML_VAL\nother: *s\n")
+    st, detail = mcp(tmp_path, roster)["hermes/*"]
+    assert st == "error" and "YAMLError" in detail and "EXPOSED_YAML_VAL" not in detail
+
+    # Valid Hermes config parses cleanly
+    parsed = cw._loads_yaml_strict(GOOD_HERMES)
+    assert parsed["mcp_servers"]["basic-memory"]["enabled"] is True
+
+
+def test_bounded_subprocess_timeout_cap_and_none_pipe_guard(tmp_path, monkeypatch):
+    # Normal output and invalid UTF-8 replacement
+    script = tmp_path / "ok.sh"
+    script.write_bytes(b"#!/bin/sh\nprintf 'ok\\377\\n'\n")
+    script.chmod(0o755)
+    cp = cw._run_bounded_subprocess([str(script)], dict(os.environ), timeout_s=5, max_output_bytes=1024)
+    assert cp.returncode == 0 and "\ufffd" in cp.stdout
+
+    # Combined output cap exceeded kills child and raises ValueError
+    flood = tmp_path / "flood.sh"
+    flood.write_text("#!/bin/sh\npython3 -c 'import sys; sys.stdout.write(\"x\"*5000)'\n", encoding="utf-8")
+    flood.chmod(0o755)
+    with pytest.raises(ValueError, match="byte cap"):
+        cw._run_bounded_subprocess([str(flood)], dict(os.environ), timeout_s=5, max_output_bytes=256)
+
+    # Timeout kills process group (including background sleep holding stdout open)
+    sleeper = tmp_path / "sleep.sh"
+    sleeper.write_text("#!/bin/sh\n(sleep 30) &\nsleep 30\n", encoding="utf-8")
+    sleeper.chmod(0o755)
+    with pytest.raises(subprocess.TimeoutExpired):
+        cw._run_bounded_subprocess([str(sleeper)], dict(os.environ), timeout_s=0.3, max_output_bytes=1024)
+
+    # Explicit stdout/stderr None guard without assert
+    class _FakeProc:
+        pid = 999999
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            return None
+
+    monkeypatch.setattr(cw.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    with pytest.raises(OSError, match="pipes unavailable"):
+        cw._run_bounded_subprocess([str(script)], dict(os.environ), timeout_s=5, max_output_bytes=1024)
+
+
+def test_timeout_port_url_and_host_validation(monkeypatch):
+    for bad_t in (True, False, _IntSub(5), _FloatSub(5.0), float("nan"), float("inf"), float("-inf"), 0, -1, 10**400, 1e9, "5", None):
+        with pytest.raises(ValueError):
+            cw._validate_timeout(bad_t)
+    assert cw._validate_timeout(10) == 10.0
+    assert cw._validate_timeout(0.5) == 0.5
+
+    for bad_p in (True, False, _IntSub(80), 0, -1, 65536, 10**400, 80.0, "80", None):
+        with pytest.raises(ValueError):
+            cw._validate_port(bad_p)
+    assert cw._validate_port(1) == 1
+    assert cw._validate_port(65535) == 65535
+
+    for bad_url in (
+        _StrSub("https://example.test/mcp"),
+        "ftp://example.test/mcp",
+        "http://example.test:0/mcp",
+        "http://example.test:65536/mcp",
+        _join("https://", "u", ":", "v", "@", "example.test/mcp"),
+        "https://example.test/mcp?a=1",
+        "https://example.test/mcp#frag",
+        "https://example.test/\x1bmcp",
+        "https:///nohost",
+    ):
+        with pytest.raises(ValueError):
+            cw._validate_http_url(bad_url)
+    assert cw._validate_http_url("https://example.test:443/mcp") == "https://example.test:443/mcp"
+    assert cw._is_loopback_url("http://127.0.0.1:0/mcp") is False
+    assert cw._is_loopback_url("http://127.0.0.1:8080/mcp") is True
+
+    # Host-scoped remote URL with credentials or invalid port fails closed
+    st, _ = cw._judge_host_scoped_remote(
+        "codex", "hermes",
+        {"url": _join("https://", "u", ":", "v", "@", "example.test/mcp")},
+        hosts=["bigmac"], remote_auth=None,
+    )
+    assert st == "wrong-url"
+
+    # gethostname returning subclass/control chars fails closed
+    monkeypatch.delenv("ADE_LOCAL_HOST", raising=False)
+    monkeypatch.setattr(cw.socket, "gethostname", lambda: _StrSub("bigmac"))
+    assert cw._resolve_host(None) is None
+    monkeypatch.setattr(cw.socket, "gethostname", lambda: "bigmac\x07")
+    assert cw._resolve_host(None) is None
+
+
+def test_dir_fd_atomic_write_fsync_and_macos_root_alias(tmp_path, monkeypatch):
+    # Symlink leaf refused by _read_text_nofollow and reported as error in observe_mcp
+    real = tmp_path / "real.json"
+    real.write_text("{}", encoding="utf-8")
+    link = tmp_path / ".claude.json"
+    link.symlink_to(real)
+    with pytest.raises(OSError):
+        cw._read_text_nofollow(link)
+
+    # Oversized read rejected
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"a" * 2048)
+    with pytest.raises(ValueError, match="byte limit"):
+        cw._read_text_nofollow(big, max_bytes=512)
+
+    # FIFO rejected without blocking
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError):
+        cw._read_text_nofollow(fifo, max_bytes=512)
+
+    # Atomic 0o600 write enforces fchmod(0o600) before fsync(fd) and fsync(dir_fd)
+    events: list[str] = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+    target = tmp_path / "state.json"
+
+    def track_fchmod(fd, mode):
+        events.append(f"fchmod:{oct(mode)}")
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd):
+        events.append("fsync")
+        return real_fsync(fd)
+
+    def track_replace(src, dst, **kw):
+        events.append("replace")
+        return real_replace(src, dst, **kw)
+
+    monkeypatch.setattr(os, "fchmod", track_fchmod)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(os, "replace", track_replace)
+    cw._atomic_write_text(target, '{"ok": true}\n')
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert target.read_text(encoding="utf-8") == '{"ok": true}\n'
+    assert events[-4:] == ["fchmod:0o600", "fsync", "replace", "fsync"]
+
+    # Tolerated directory fsync errnos vs fatal EIO
+    for err in (cw.errno.EINVAL, cw.errno.EROFS, cw.errno.ENOTSUP, cw.errno.EOPNOTSUPP):
+        monkeypatch.setattr(os, "fsync", lambda fd, e=err: (_ for _ in ()).throw(OSError(e, "ignored")))
+        cw._fsync_dir_fd(0)
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(cw.errno.EIO, "io fail")))
+    with pytest.raises(OSError) as exc_info:
+        cw._fsync_dir_fd(0)
+    assert exc_info.value.errno == cw.errno.EIO
+
+    # macOS root alias helper mocks
+    class _St:
+        def __init__(self, mode, uid=0):
+            self.st_mode = mode
+            self.st_uid = uid
+
+    monkeypatch.setattr(cw.sys, "platform", "darwin")
+    closed: list[int] = []
+    seen_flags: list[int] = []
+
+    def make_mocks(part, *, alias_mode=0o120777, alias_uid=0, target_link=None,
+                   private_mode=0o040755, private_uid=0, sub_mode=0o040755, sub_uid=0):
+        tgt = target_link if target_link is not None else f"private/{part}"
+        fd_map = {10: _St(private_mode, private_uid), 20: _St(sub_mode, sub_uid)}
+
+        def fake_lstat(name, dir_fd=None):
+            return _St(alias_mode, alias_uid)
+
+        def fake_readlink(name, dir_fd=None):
+            return tgt
+
+        def fake_open(name, flags, dir_fd=None):
+            seen_flags.append(flags)
+            assert flags & os.O_NOFOLLOW
+            if name == "private" and dir_fd == 1:
+                return 10
+            if name == part and dir_fd == 10:
+                return 20
+            raise AssertionError((name, dir_fd))
+
+        def fake_fstat(fd):
+            return fd_map[fd]
+
+        class _OsProxy:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            lstat = staticmethod(fake_lstat)
+            readlink = staticmethod(fake_readlink)
+            open = staticmethod(fake_open)
+            fstat = staticmethod(fake_fstat)
+            close = staticmethod(lambda fd: closed.append(fd))
+
+        monkeypatch.setattr(cw, "os", _OsProxy())
+
+    # Valid /var, /etc (0o755) and /tmp (0o1777 sticky allowed ONLY on private/tmp)
+    for part, sub_mode in (("var", 0o040755), ("etc", 0o040755), ("tmp", 0o041777)):
+        closed.clear()
+        seen_flags.clear()
+        make_mocks(part, sub_mode=sub_mode)
+        assert cw._open_macos_root_alias(1, part) == 20
+        assert seen_flags and all(f & os.O_NOFOLLOW for f in seen_flags)
+        assert 10 in closed
+
+    # Absolute /private/<part> readlink target also allowed
+    make_mocks("var", target_link="/private/var")
+    assert cw._open_macos_root_alias(1, "var") == 20
+
+    # Rejected cases
+    with pytest.raises(OSError):
+        cw._open_macos_root_alias(1, "opt")
+    for kwargs in (
+        {"alias_mode": 0o040755},
+        {"alias_uid": 501},
+        {"target_link": "/evil/var"},
+        {"private_mode": 0o040777},
+        {"private_mode": 0o041777},
+        {"private_uid": 501},
+        {"sub_mode": 0o041777},  # sticky 0o1777 rejected on private/var
+        {"sub_mode": 0o040775},
+        {"sub_uid": 501},
+    ):
+        make_mocks("var", **kwargs)
+        with pytest.raises(OSError):
+            cw._open_macos_root_alias(1, "var")
+
+    make_mocks("tmp", sub_mode=0o040777)  # non-sticky 0o777 rejected on private/tmp
+    with pytest.raises(OSError):
+        cw._open_macos_root_alias(1, "tmp")
+
+    # Non-darwin refuses alias traversal
+    monkeypatch.setattr(cw.sys, "platform", "linux")
+    with pytest.raises(OSError):
+        cw._open_macos_root_alias(1, "var")
+
+
+def test_env_home_and_host_validation_unicode_and_subclasses(monkeypatch):
+    # Absent HOME falls back to pwd
+    monkeypatch.setattr(cw.pwd, "getpwuid", lambda uid: type("Pw", (), {"pw_dir": "/home/fallback"})())
+    assert cw._resolve_env_home({}) == Path("/home/fallback")
+
+    # Present-invalid HOME fails closed (incl. StrSub, "", relative, .., Cc/Cf/Cs/Zl/Zp)
+    for bad in (
+        _StrSub("/home/ok"),
+        "",
+        "relative/home",
+        "/home/a/../b",
+        "/home/a\x07b",
+        "/home/a\x1bb",
+        "/home/a\x7fb",
+        "/home/a\x85b",
+        "/home/a\u2028b",
+        "/home/a\u2029b",
+        "/home/a\u200bb",
+        "/home/a\ud800b",
+        "/home/a\x00b",
+        "/home/a\nb",
+    ):
+        with pytest.raises(ValueError):
+            cw._resolve_env_home({"HOME": bad})
+
+    # ADE_LOCAL_HOST absent vs present-invalid
+    assert cw._validate_env_host({}) == (False, None)
+    for bad in (
+        _StrSub("bigmac"),
+        "",
+        "   ",
+        "bigmac\x07",
+        "bigmac\x1b",
+        "bigmac\x7f",
+        "bigmac\x85",
+        "bigmac\u2028",
+        "bigmac\u200b",
+        "localhost",
+    ):
+        assert cw._validate_env_host({"ADE_LOCAL_HOST": bad}) == (True, None)
+    assert cw._validate_env_host({"ADE_LOCAL_HOST": "BigMac.local"}) == (True, "bigmac")
+
+
+def test_strict_lines_and_exact_types(tmp_path):
+    for sep in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        assert cw._split_lines_strict(f"a{sep}b") == [f"a{sep}b"]
+    assert cw._split_lines_strict("a\r\nb\nc\n") == ["a", "b", "c"]
+
+    # Subclass rejections in validate_registry
+    base = {
+        "schema_version": _IntSub(1),
+        "server": [{
+            "id": "svc", "transport": "local-http", "url": "http://127.0.0.1:8080/mcp",
+            "owner": "local", "state": "shared-safe",
+            "auth": {"kind": "none", "keys": [], "store": "none"},
+            "capabilities": ["cap"], "expected": {"claude": "user"},
+        }],
+    }
+    with pytest.raises(ValueError):
+        cw.validate_registry(base)
+    base["schema_version"] = 1
+    base["server"][0]["id"] = _StrSub("svc")
+    with pytest.raises(ValueError):
+        cw.validate_registry(base)
+    assert cw._parse_lazy_head([_StrSub("--id"), "x"], "x", 600) is not None
+    assert cw.safe_url(_StrSub("https://example.test/x"), "") == "<non-string>"
+    assert cw.normalize_host(_StrSub("bigmac")) is None
+
+
+def test_sanitizer_46_secret_probes_and_idempotency():
+    pw = _join("z9", "K7", "v2")
+    tok = _join("tok", "_", "Q8", "m4", "n2")
+    pem_hdr = _join("-----", "BE", "GIN ", "PRIV", "ATE KEY", "-----")
+    pem_ftr = _join("-----", "EN", "D ", "PRIV", "ATE KEY", "-----")
+    pem_body = _join("KEY", "BODY", "01", "SAMPLE")
+    aws_hdr = _join("AWS4", "-HMAC-", "SHA256")
+    aws_cred = _join("Cred", "ential=")
+    aws_sig = _join("Sign", "ature=")
+    dig_resp = _join("resp", "onse=")
+    b_tok = _join("Bea", "rer ")
+    bas_tok = _join("Bas", "ic ")
+
+    probes: list[tuple[str, str]] = [
+        # URLs with creds, comma/semicolon passwords, split at subsequent ,/;+scheme and nested scheme (incl. go_)
+        (_join("https://", "u", ":", pw, "@", "example.test/p"), pw),
+        (_join("https://", "u", ":", pw, ",1", "@", "example.test/p"), pw),
+        (_join("https://", "u", ":", pw, ";1", "@", "example.test/p"), pw),
+        (_join("https://", "u", ":", pw, "@", "a.test/p,https://u2:", tok, "@b.test/q"), pw),
+        (_join("https://", "u", ":", pw, "@", "a.test/p,https://u2:", tok, "@b.test/q"), tok),
+        (_join("https://", "u", ":", pw, "@", "a.test/p;https://u2:", tok, "@b.test/q"), tok),
+        (_join("https://a.test/r=go_http://", "u", ":", pw, "@", "evil.test/p"), pw),
+        (_join("go_custom://", "u", ":", pw, "@", "evil.test/p"), pw),
+        # Past-'/' later non-slash '@' even after authority '@'
+        (_join("https://", "u", ":", pw, "@", "s/w", "@", "evil.test/p"), pw),
+        (_join("https://", "u", ":", pw, "@", "s.test/w", "@", "evil.test/p"), "w@evil"),
+        (_join("u", ":", pw, "@", "s/w", "@", "evil.test/p"), pw),
+        (_join("u", ":", pw, "@", "s.test/w", "@", "evil.test/p"), pw),
+        (_join("alice/", "EX", "ID1", "@", "evil.test"), "EX" + "ID1"),
+        # Slash-at credential shapes
+        (_join("u", ":", pw, "/", "@"), pw),
+        (_join(":", pw, "/", "@"), pw),
+        (_join("usr:/", "@", "example.test"), "usr:"),
+        (_join("usr://", "@", "example.test"), "usr://@"),
+        (_join("https://usr:/", "@", "example.test"), "usr:"),
+        (_join("https://", "u", ":", pw, "/", "@", "example.test"), pw),
+        # Matrix params
+        (_join("https://example.test/app;jsessionid=", tok, "/home"), tok),
+        (_join("https://example.test/app;phpsessid=", tok), tok),
+        (_join("https://example.test/app;aspsessionid=", tok, ";cfid=", pw), tok),
+        (_join("/app;jsessionid=", tok), tok),
+        # Bounded 4-round pct-unquoting, ?next= single/double, bare next=, %2523...%253D
+        (_join("https://example.test/p?access%255Ftoken=", tok), tok),
+        (_join("https://example.test/p?access%2525255Ftoken=", tok), tok),
+        (_join("https://example.test/p?next=https%3A%2F%2Fu%3A", pw, "%40evil.test"), pw),
+        (_join("https://example.test/p?next=https%253A%252F%252Fu%253A", pw, "%2540evil.test"), pw),
+        (_join("next=https%3A%2F%2Fu%3A", pw, "%40evil.test"), pw),
+        (_join("https://example.test/p%2523token%253D", tok), tok),
+        (_join("https://example.test/p?foo=bar%2523secret%253D", tok), tok),
+        (_join("https://example.test/p?next=https://u:", pw, "@evil.test/q&page=2"), pw),
+        (_join("https://example.test/p#access_token=", tok), tok),
+        (_join("token=", tok), tok),
+        # Authorization & Proxy-Authorization variants
+        (_join("Authorization: ", "x"), ": x"),
+        (_join("Authorization: ", "a", "b", "c"), "abc"),
+        (_join("Authorization: ", b_tok, tok), tok),
+        (_join("Proxy-Authorization: ", b_tok, tok), tok),
+        (_join("Authorization: ", bas_tok, tok), tok),
+        (_join("Proxy-Authorization: ", bas_tok, tok), tok),
+        (_join("Authorization: CustomScheme ", tok), tok),
+        (_join('Authorization: "', "q", "\\\"", tok, '"'), tok),
+        (_join('Authorization: Digest username="u", realm="r", ', dig_resp, '"', tok, '"'), tok),
+        (_join('Authorization: Hawk id="i", ts="1", mac="', tok, '"'), tok),
+        (_join("Authorization: ", aws_hdr, " ", aws_cred, "id/2026, SignedHeaders=host, ", aws_sig, tok), tok),
+        # PEM full block and bare BEGIN
+        (_join("before\n", pem_hdr, "\n", pem_body, "\n", pem_ftr, "\nafter"), pem_body),
+        (_join("before\n", pem_hdr, "\n", pem_body), pem_body),
+    ]
+    assert len(probes) == 46
+    for raw, secret in probes:
+        once = cw._sanitize_text(raw)
+        twice = cw._sanitize_text(once)
+        assert secret not in once, f"leaked {secret!r} in {once!r} from {raw!r}"
+        assert "[REDACTED" in once, f"missing marker in {once!r} from {raw!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+        assert "]]" not in once, f"doubled bracket in {once!r}"
+
+    # Verify nested next= with normal trailing query keeps page=2 and no duplicate marker
+    nested = _join("https://example.test/p?next=https://u:", pw, "@evil.test/q&page=2")
+    assert cw._sanitize_text(nested) == "https://example.test/p?next=[REDACTED]&page=2"
+    # Verify full PEM keeps surrounding context
+    pem_full = _join("before\n", pem_hdr, "\n", pem_body, "\n", pem_ftr, "\nafter")
+    assert cw._sanitize_text(pem_full) == "before\n[REDACTED-PEM]\nafter"
+
+
+def test_sanitizer_22_ansi_probes_and_7_preservation_probes():
+    ansi_probes = [
+        ("\x1b[31mhi\x1b[0m", "hi"),
+        ("\x1b[1;38;2;255;0;0mred\x1b[m", "red"),
+        ("\x1b[?25lhide", "hide"),
+        ("\x1b[31", ""),
+        ("\x1b[1;2\x1b[32mok\x1b[0m", "ok"),
+        ("\x1b[1 2mrest", "2mrest"),
+        ("\x9b31mhi\x9b0m", "hi"),
+        ("\x9b31", ""),
+        ("\x1b]0;line1\nline2\x07ok", "ok"),
+        ("\x1b]0;title\x1b\\ok", "ok"),
+        ("\x1b]0;title\x9cok", "ok"),
+        ("\x1b]0;unterminated", ""),
+        ("\x1bP1;2\nbody\x1b\\ok", "ok"),
+        ("\x1bXsos\nbody\x1b\\ok", "ok"),
+        ("\x1b^pm\nbody\x1b\\ok", "ok"),
+        ("\x1b_apc\nbody\x1b\\ok", "ok"),
+        ("\x9d0;c1osc\nbody\x9cok", "ok"),
+        ("\x90dcs\nbody\x9cok", "ok"),
+        ("\x1b/def", "/def"),
+        ("\x1b(Bascii", "ascii"),
+        ("\x1bcreset", "reset"),
+        ("a\x00\x07\x08\x0b\x0c\x0d\x7f\x80\x85\x99\u200b\u2028b", "ab"),
+    ]
+    assert len(ansi_probes) == 22
+    for raw, want in ansi_probes:
+        got = cw._sanitize_text(raw)
+        assert got == want, f"{raw!r} -> {got!r}, want {want!r}"
+        assert cw._sanitize_text(got) == got
+
+    pres_probes = [
+        "[::1]:8080/@alice/repo",
+        "intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
+        "#section-2",
+        "?page=2&sort=asc",
+        "http://[::1]:8080/@alice/repo",
+    ]
+    assert len(pres_probes) == 7
+    for s in pres_probes:
+        assert cw._sanitize_text(s) == s
+
+
+def test_18_50k_timing_benchmarks():
+    import time
+
+    pw = _join("p", "w", "9")
+    url_unit = _join("https://", "u", ":", pw, "@", "a.test/x")
+    comma_urls = ",".join([url_unit] * 2500)
+    semi_urls = ";".join([url_unit] * 2500)
+    at_spam = "a@b.test/" * 5555
+    pct_spam = "%25" * 16_667
+    qf_spam = "?a=1&" * 10_000
+    begin_spam = "-----BEGIN " * 5950
+    csi_abort = "\x1b[" * 25_000
+    osc_abort = "\x1b]0;" * 16_000
+    auth_spam = "Authorization: " * 3500
+    unauth_spam = "Unauthorized: " * 3500
+    long_id = "a" * 50_000 + "!"
+
+    sanitizer_cases = [
+        ("comma_urls", comma_urls, 0.05),
+        ("semi_urls", semi_urls, 0.05),
+        ("at_spam", at_spam, 0.05),
+        ("pct_spam", pct_spam, 0.05),
+        ("qf_spam", qf_spam, 0.05),
+        ("begin_spam", begin_spam, 0.05),
+        ("csi_abort", csi_abort, 0.1),
+        ("osc_abort", osc_abort, 0.1),
+        ("auth_spam", auth_spam, 0.1),
+        ("unauth_spam", unauth_spam, 0.1),
+    ]
+    other_cases = [
+        ("SAFE_ID", lambda: cw.SAFE_ID.match(long_id)),
+        ("SAFE_HOST", lambda: cw.SAFE_HOST.match(long_id)),
+        ("SAFE_URL", lambda: cw.SAFE_URL.match("https://" + long_id)),
+        ("SAFE_CMD", lambda: cw.SAFE_CMD.match(long_id)),
+        ("SAFE_ARG", lambda: cw.SAFE_ARG.match(long_id)),
+        ("SAFE_AUTH_KEY", lambda: cw.SAFE_AUTH_KEY.match(long_id)),
+        ("LAZY_ID_RE", lambda: cw.LAZY_ID_RE.match(long_id)),
+        ("classify_skill_state", lambda: cw.classify_skill_state("copied " + " (" * 25_000 + ")")),
+    ]
+    assert len(sanitizer_cases) + len(other_cases) == 18
+
+    for name, payload, limit in sanitizer_cases:
+        t0 = time.perf_counter()
+        cw._sanitize_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < limit, f"{name} took {elapsed:.4f}s (limit {limit}s)"
+
+    for name, fn in other_cases:
+        t0 = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name} took {elapsed:.4f}s (limit 0.1s)"
+
+
+def test_sanitizer_json_auth_proto_relative_and_redacted_smuggling():
+    import time
+
+    tok = _join("tok", "_", "W2", "k9", "m3")
+    pw = _join("p", "W2", "_", "z7")
+    b_tok = _join("Bea", "rer ")
+    bas_tok = _join("Bas", "ic ")
+
+    # JSON-quoted and escaped-quote Authorization / Proxy-Authorization headers
+    json_auth_cases = [
+        json.dumps({"Authorization": b_tok + '"' + tok + '"', "ok": 1}),
+        json.dumps({"Proxy-Authorization": bas_tok + '"' + tok + '"', "ok": 1}),
+        _join("{'Authorization': '", b_tok, "\\'", tok, "\\'', 'ok': 1}"),
+        _join('{"Authorization" : "', b_tok, '\\"', tok, '\\"", "ok": 1}'),
+        _join('{\\"Authorization\\": \\"', b_tok, tok, '\\", \\"ok\\": 1}'),
+        _join('{\\"Authorization\\": \\"', b_tok, '\\\\\\"', tok, '\\\\\\"\\", \\"ok\\": 1}'),
+        _join("Authorization: ", b_tok, '\\"', tok, '\\"'),
+        _join("Authorization: ", b_tok, '\\"a ', tok, '\\"'),
+    ]
+    for raw in json_auth_cases:
+        once = cw._sanitize_text(raw)
+        twice = cw._sanitize_text(once)
+        assert tok not in once, f"leaked {tok!r} in {once!r} from {raw!r}"
+        assert "[REDACTED]" in once, f"missing marker in {once!r}"
+        assert "]]" not in once, f"doubled bracket in {once!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+    assert cw._sanitize_text(json.dumps({"Authorization": b_tok + '"' + tok + '"', "ok": 1})) == (
+        '{"Authorization": [REDACTED], "ok": 1}'
+    )
+    assert cw._sanitize_text('{"Authorization": "Bearer \\\\", "ok": 1}') == (
+        '{"Authorization": [REDACTED], "ok": 1}'
+    )
+    assert cw._sanitize_text('{"Unauthorized": "ok", "x": 1}') == '{"Unauthorized": "ok", "x": 1}'
+
+    # Protocol-relative =// credential URLs in query parameters
+    proto_cases = [
+        (_join("https://example.test/p?x=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("https://example.test/p?next=//u:", tok, "@evil.example.test/p&page=2"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ",1@evil.example.test/p&page=2"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ",a=b@evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ";1@evil.example.test/p;jsessionid=", pw), pw),
+        (_join("?x=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("?next=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=//u%3A", tok, "%40evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=%2F%2Fu%3A", tok, "%40evil.example.test%2Fp"), tok),
+        (_join("https://example.test/p?x=//evil.example.test/p,token=", tok), tok),
+    ]
+    for raw, secret in proto_cases:
+        once = cw._sanitize_text(raw)
+        twice = cw._sanitize_text(once)
+        assert secret not in once, f"leaked {secret!r} in {once!r} from {raw!r}"
+        assert "[REDACTED]" in once, f"missing marker in {once!r}"
+        assert "]]" not in once, f"doubled bracket in {once!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+    assert cw._sanitize_text(_join("https://example.test/p?x=//u:", tok, "@evil.example.test/p")) == (
+        "https://example.test/p?x=//[REDACTED]@evil.example.test/p"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?next=//u:", tok, "@evil.example.test/p&page=2")) == (
+        "https://example.test/p?next=[REDACTED]&page=2"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?x=//u:", tok, ";1@evil.example.test/p;jsessionid=", pw)) == (
+        "https://example.test/p?x=//[REDACTED]@evil.example.test/p;jsessionid=[REDACTED]"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?x=//evil.example.test/p,token=", tok)) == (
+        "https://example.test/p?x=//evil.example.test/p,token=[REDACTED]"
+    )
+    assert cw._sanitize_text("https://example.test/p?x=//evil.example.test/p") == (
+        "https://example.test/p?x=//evil.example.test/p"
+    )
+
+    # [REDACTED] auth header smuggling and spurious ']]'
+    smug_cases = [
+        (_join("Authorization: ", b_tok, "[REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", b_tok, tok), "Authorization: [REDACTED]"),
+        (_join('Authorization: [REDACTED] Digest username="u", response="', tok, '"'), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] a=1, b=", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: ", b_tok, "[REDACTED] a=1, b=", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", tok, " X-Keep: ok"), "Authorization: [REDACTED] X-Keep: ok"),
+        (_join("Authorization: [REDACTED] X-Keep: ok"), "Authorization: [REDACTED] X-Keep: ok"),
+        (
+            _join("Authorization: [REDACTED] Proxy-Authorization: ", b_tok, tok),
+            "Authorization: [REDACTED] Proxy-Authorization: [REDACTED]",
+        ),
+        (_join("Authorization: ", b_tok, "[REDACTED] [REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED]", tok), "Authorization: [REDACTED]"),
+        ("Authorization: [REDACTED], ok=1", "Authorization: [REDACTED], ok=1"),
+        ("Authorization: [REDACTED]\nok=1", "Authorization: [REDACTED]\nok=1"),
+        ("Authorization: [REDACTED]   \nok=1", "Authorization: [REDACTED]   \nok=1"),
+        ('{"Authorization": [REDACTED], "ok": 1}', '{"Authorization": [REDACTED], "ok": 1}'),
+    ]
+    for raw, want in smug_cases:
+        once = cw._sanitize_text(raw)
+        assert once == want, f"{raw!r} -> {once!r}, want {want!r}"
+        assert tok not in once
+        assert "]]" not in once
+        assert cw._sanitize_text(once) == once
+
+    # Verify O(N) performance on 50k inputs for the new branches
+    for payload in (
+        '{"Authorization": "' + "a" * 50_000 + '"}',
+        "authorization" + " " * 50_000,
+        "Authorization: " + "[REDACTED] " * 4_500,
+        "?x=//" + "a," * 16_000,
+    ):
+        t0 = time.perf_counter()
+        cw._sanitize_text(payload)
+        assert time.perf_counter() - t0 < 0.1
+
+
+@needs_yaml
+def test_strict_yaml_rejects_escaped_surrogates_and_allows_astral_and_literal():
+    for payload in (
+        'a: "\\uD800"\n',
+        '"\\uD800": 1\n',
+        'a: "\\uDC00"\n',
+        'a: "\\uDFFF"\n',
+        '- "\\uD800"\n',
+        'a: "\\uD83D\\uDE00"\n',
+    ):
+        with pytest.raises(cw._StrictYamlError):
+            cw._loads_yaml_strict(payload)
+
+    assert cw._loads_yaml_strict('a: "\\U0001F600"\n') == {"a": "\U0001f600"}
+    assert cw._loads_yaml_strict("a: '\\uD800'\n") == {"a": "\\uD800"}
+    assert cw._loads_yaml_strict("a: '\\\\uD800'\n") == {"a": "\\\\uD800"}
