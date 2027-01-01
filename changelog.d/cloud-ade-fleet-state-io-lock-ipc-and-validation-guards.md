@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `bin/ade_fleet_state.py` with strict home and path validation (no `pwd` fallback), bounded `O_NOFOLLOW`/`O_NONBLOCK`/`dir_fd` JSON reading with duplicate-key, non-finite, nesting-depth, `RecursionError`, and lone-surrogate checks across state reads and coord config discovery, `dir_fd`-based atomic writes and lockfiles with `0600` pre-write `fchmod` and `BaseException` cleanup, strict `CoordFleetClient` timeout, ancestor-symlink, IPC JSON, and error-code sanitization guards, and `bool`/overflow/control-character validation across state, timestamp, beacon, cached-beacon, and lease helpers (#1796)

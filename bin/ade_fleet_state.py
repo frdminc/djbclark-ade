@@ -13,13 +13,15 @@ import contextlib
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import socket
 import stat
-import tempfile
+import sys
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,10 +35,19 @@ INTERACTIVE_FILENAME = "interactive-host.json"
 MAX_STATE_BYTES = 64 * 1024
 MAX_BEACON_BYTES = 512 * 1024
 MAX_IPC_BYTES = 4 * 1024 * 1024
+MAX_TIMEOUT_S = 86_400.0
+MAX_IPC_ERROR_CODE_LEN = 64
+MAX_JSON_DEPTH = 64
 
 _HOST_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _LEASE_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+_UNSAFE_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 
 LEASE_TTL_MS = 45_000
 LEASE_RENEW_INTERVAL_S = 15.0
@@ -52,15 +63,335 @@ class FleetStateConflictError(FleetStateError):
     """Raised when a NATS CAS update conflicts with a newer remote revision."""
 
 
+def _has_unsafe_chars(text: str) -> bool:
+    return any(ch == "\x00" or unicodedata.category(ch) in _UNSAFE_UNICODE_CATS for ch in text)
+
+
+def _strip_unsafe_chars(text: str) -> str:
+    return "".join(
+        ch for ch in text if ch != "\x00" and unicodedata.category(ch) not in _UNSAFE_UNICODE_CATS
+    )
+
+
+def _sanitize_ipc_code(raw: Any, max_len: int = MAX_IPC_ERROR_CODE_LEN) -> str:
+    if not isinstance(raw, str):
+        return "UNKNOWN"
+    cleaned = _strip_unsafe_chars(raw).strip()
+    if not cleaned:
+        return "UNKNOWN"
+    return cleaned[:max_len]
+
+
+def _validate_path_str(raw: Any, label: str, *, require_abs: bool = True) -> str:
+    if not isinstance(raw, str):
+        raise FleetStateError(f"{label} must be a string path")
+    if not raw or raw != raw.strip():
+        raise FleetStateError(f"{label} must be non-empty without outer whitespace")
+    if _has_unsafe_chars(raw):
+        raise FleetStateError(f"{label} contains unsafe control or invisible characters")
+    if require_abs and not os.path.isabs(raw):
+        raise FleetStateError(f"{label} must be an absolute path")
+    return raw
+
+
+def _safe_home(
+    home: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> Path:
+    if home is not None:
+        if not isinstance(home, (str, Path)):
+            raise FleetStateError("home must be a Path or str")
+        raw = _validate_path_str(str(home), "home", require_abs=True)
+        return Path(raw)
+    env = environ if environ is not None else os.environ
+    raw_env = env.get("HOME")
+    if not isinstance(raw_env, str):
+        raise FleetStateError("HOME is unset")
+    raw = _validate_path_str(raw_env, "HOME", require_abs=True)
+    return Path(raw)
+
+
+def _expand_user_path(
+    raw: Any,
+    *,
+    home: Path | None = None,
+    environ: dict[str, str] | None = None,
+    label: str = "path",
+) -> Path:
+    text = _validate_path_str(raw, label, require_abs=False)
+    if text == "~":
+        return _safe_home(home=home, environ=environ)
+    if text.startswith("~/"):
+        rest = text[2:]
+        if not rest or rest.startswith("/"):
+            raise FleetStateError(f"{label} contains malformed home prefix")
+        return _safe_home(home=home, environ=environ) / rest
+    if text.startswith("~"):
+        raise FleetStateError(f"{label} must not use ~user expansion")
+    if not os.path.isabs(text):
+        raise FleetStateError(f"{label} must be an absolute path")
+    return Path(text)
+
+
+def _check_no_lone_surrogates(obj: Any, label: str) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if any(0xD800 <= ord(ch) <= 0xDFFF for ch in cur):
+                raise FleetStateError(f"{label}: string contains lone surrogate")
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _check_json_depth(text: str, label: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise FleetStateError(f"{label}: JSON nesting exceeds maximum depth ({max_depth})")
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+
+
+def _loads_strict_json(raw: bytes | str, *, max_bytes: int, label: str = "JSON") -> Any:
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1:
+        raise FleetStateError(f"{label}: invalid max_bytes {max_bytes!r}")
+    if isinstance(raw, (bytes, bytearray)):
+        raw_bytes = bytes(raw)
+        if len(raw_bytes) > max_bytes:
+            raise FleetStateError(f"{label}: exceeds maximum size ({max_bytes} bytes)")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise FleetStateError(f"{label}: invalid UTF-8 ({exc})") from exc
+    elif isinstance(raw, str):
+        try:
+            raw_bytes = raw.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise FleetStateError(f"{label}: invalid UTF-8 ({exc})") from exc
+        if len(raw_bytes) > max_bytes:
+            raise FleetStateError(f"{label}: exceeds maximum size ({max_bytes} bytes)")
+        text = raw
+    else:
+        raise FleetStateError(f"{label}: expected bytes or str")
+
+    _check_json_depth(text, label)
+
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise FleetStateError(f"{label}: duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise FleetStateError(f"{label}: non-finite JSON constant {token!r}")
+
+    def _parse_strict_float(token: str) -> float:
+        try:
+            val = float(token)
+        except OverflowError as exc:
+            raise FleetStateError(f"{label}: non-finite JSON number {token!r}") from exc
+        if not math.isfinite(val):
+            raise FleetStateError(f"{label}: non-finite JSON number {token!r}")
+        return val
+
+    try:
+        obj = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_constant,
+            parse_float=_parse_strict_float,
+        )
+    except FleetStateError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise FleetStateError(f"{label}: invalid JSON ({exc})") from exc
+
+    _check_no_lone_surrogates(obj, label)
+    return obj
+
+
+def _safe_close(fd: int | None) -> None:
+    if fd is None:
+        return
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _is_macos_system_root_symlink(path: Path) -> bool:
+    if sys.platform != "darwin" or str(path) not in ("/var", "/tmp", "/etc"):
+        return False
+    try:
+        st = os.lstat(path)
+        return (
+            stat.S_ISLNK(st.st_mode)
+            and st.st_uid == 0
+            and os.readlink(path) == f"private{path}"
+        )
+    except OSError:
+        return False
+
+
+def _reject_symlink_ancestors(path: Path, label: str, *, allow_missing: bool = False) -> None:
+    if not path.is_absolute():
+        raise FleetStateError(f"{label}: path must be absolute")
+    cur = Path(path.anchor)
+    for part in path.parts[1:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise FleetStateError(f"{label}: path must not contain '..'")
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if allow_missing:
+                return
+            raise
+        except OSError as exc:
+            raise FleetStateError(f"{label}: {exc.strerror or exc}") from exc
+        if stat.S_ISLNK(st.st_mode) and not _is_macos_system_root_symlink(cur):
+            raise FleetStateError(f"{label}: refusing symlink component {cur}")
+
+
+def _step_dir_fd(cur_fd: int, cur_path: Path, part: str, label: str, *, create: bool) -> tuple[int, Path]:
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    next_path = cur_path / part
+
+    def _is_symlink_entry() -> bool:
+        try:
+            return stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode)
+        except OSError:
+            return False
+
+    try:
+        return os.open(part, dir_flags, dir_fd=cur_fd), next_path
+    except FileNotFoundError:
+        if not create:
+            raise
+        try:
+            os.mkdir(part, 0o700, dir_fd=cur_fd)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise FleetStateError(f"{label}: cannot create directory: {exc.strerror or exc}") from exc
+        try:
+            return os.open(part, dir_flags, dir_fd=cur_fd), next_path
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_entry()):
+                raise FleetStateError(
+                    f"{label}: state directory must be a real directory, not a symlink"
+                ) from exc
+            raise FleetStateError(f"{label}: {exc.strerror or exc}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_entry()):
+            if cur_path == Path("/") and _is_macos_system_root_symlink(next_path):
+                priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
+                try:
+                    sub_fd = os.open(part, dir_flags, dir_fd=priv_fd)
+                finally:
+                    _safe_close(priv_fd)
+                return sub_fd, Path("/private") / part
+            raise FleetStateError(
+                f"{label}: state directory must be a real directory, not a symlink"
+            ) from exc
+        raise FleetStateError(f"{label}: {exc.strerror or exc}") from exc
+
+
+def _open_dir_nofollow(
+    path: Path,
+    label: str,
+    *,
+    create: bool = False,
+    check_owner: bool = False,
+    chmod_private: bool = False,
+) -> int:
+    if not isinstance(path, (str, Path)):
+        raise FleetStateError(f"{label}: directory must be a Path or str")
+    raw = _validate_path_str(str(path), label, require_abs=True)
+    target = Path(raw)
+    if create:
+        _reject_symlink_ancestors(target, label, allow_missing=True)
+    cur_fd = os.open("/", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    cur_path = Path("/")
+    try:
+        for part in target.parts[1:]:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise FleetStateError(f"{label}: path must not contain '..'")
+            next_fd, next_path = _step_dir_fd(cur_fd, cur_path, part, label, create=create)
+            _safe_close(cur_fd)
+            cur_fd = next_fd
+            cur_path = next_path
+        st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise FleetStateError(f"{label}: state directory must be a real directory, not a symlink")
+        if check_owner:
+            uid = os.geteuid()
+            if st.st_uid != uid:
+                raise FleetStateError(f"{label}: state directory owned by uid {st.st_uid} (expected {uid})")
+        if chmod_private and (st.st_mode & 0o077):
+            os.fchmod(cur_fd, 0o700)
+        return cur_fd
+    except BaseException:
+        _safe_close(cur_fd)
+        raise
+
+
+def _validate_timeout_s(timeout_s: Any) -> float:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise FleetStateError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+    try:
+        val = float(timeout_s)
+    except OverflowError as exc:
+        raise FleetStateError(f"timeout_s overflows float: {timeout_s!r}") from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_TIMEOUT_S:
+        raise FleetStateError(f"timeout_s must be in (0, {MAX_TIMEOUT_S}], got {timeout_s!r}")
+    return val
+
+
+def _coerce_nonneg_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise FleetStateError(f"{label} must be a non-negative finite number, got {val!r}")
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise FleetStateError(f"{label} overflows float: {val!r}") from exc
+    if not math.isfinite(f) or f < 0.0:
+        raise FleetStateError(f"{label} must be a non-negative finite number, got {val!r}")
+    return f
+
+
 def default_state_dir(
     home: Path | None = None,
     environ: dict[str, str] | None = None,
 ) -> Path:
     env = environ if environ is not None else os.environ
     explicit = env.get("ADE_FLEET_STATE_DIR")
-    if explicit:
-        return Path(explicit).expanduser()
-    return (home or Path.home()) / ".local" / "state" / "djbclark-ade" / "fleet"
+    if explicit is not None and explicit != "":
+        return _expand_user_path(explicit, home=home, environ=env, label="ADE_FLEET_STATE_DIR")
+    return _safe_home(home=home, environ=env) / ".local" / "state" / "djbclark-ade" / "fleet"
 
 
 def default_lw_state_dir(
@@ -69,9 +400,9 @@ def default_lw_state_dir(
 ) -> Path:
     env = environ if environ is not None else os.environ
     explicit = env.get("LW_STATE_DIR")
-    if explicit:
-        return Path(explicit).expanduser()
-    return (home or Path.home()) / ".local" / "state" / "load-watch"
+    if explicit is not None and explicit != "":
+        return _expand_user_path(explicit, home=home, environ=env, label="LW_STATE_DIR")
+    return _safe_home(home=home, environ=env) / ".local" / "state" / "load-watch"
 
 
 def mirror_path(
@@ -101,24 +432,58 @@ def parse_utc_ts(raw: Any) -> datetime:
     """Parse an ISO-8601 timezone-aware timestamp into a UTC datetime."""
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("timestamp must be a non-empty string")
+    if _has_unsafe_chars(raw):
+        raise ValueError("timestamp contains unsafe characters")
+    if len(raw) > 128:
+        raise ValueError("timestamp exceeds maximum length")
     text = raw.strip()
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
-    dt = datetime.fromisoformat(text)
-    if dt.tzinfo is None:
+    try:
+        dt = datetime.fromisoformat(text)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid timestamp: {exc}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("timestamp must include a timezone offset or 'Z'")
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"timestamp out of range: {exc}") from exc
 
 
 def _is_nonneg_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
+def _require_nonneg_int(v: Any, label: str) -> int:
+    if not _is_nonneg_int(v):
+        raise FleetStateError(f"{label} must be a non-negative integer, got {v!r}")
+    return v
+
+
+def _finite_ms(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        try:
+            return int(val)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
 def next_hlc_ms(prev_hlc_ms: int = 0, wall_ms: int | None = None) -> int:
     """Monotonic hybrid logical clock millisecond timestamp: max(wall_ms, prev + 1)."""
     if not _is_nonneg_int(prev_hlc_ms):
         raise FleetStateError(f"prev_hlc_ms must be a non-negative integer, got {prev_hlc_ms!r}")
-    now_ms = int(time.time() * 1000) if wall_ms is None else int(wall_ms)
+    if wall_ms is None:
+        now_ms = int(time.time() * 1000)
+    else:
+        now_ms = _require_nonneg_int(wall_ms, "wall_ms")
     return max(now_ms, prev_hlc_ms + 1)
 
 
@@ -128,7 +493,7 @@ def validate_state_record(rec: Any) -> dict[str, Any]:
         raise FleetStateError("state record must be a JSON object")
 
     ver = rec.get("schema_version")
-    if isinstance(ver, bool) or ver != SCHEMA_VERSION:
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver != SCHEMA_VERSION:
         raise FleetStateError(f"unsupported schema_version {ver!r} (expected {SCHEMA_VERSION})")
 
     interactive_host = rec.get("interactive_host")
@@ -142,6 +507,8 @@ def validate_state_record(rec: Any) -> dict[str, Any]:
         previous_host = "none"
     if not isinstance(previous_host, str):
         raise FleetStateError("previous_host must be a string")
+    if previous_host != "none" and not _HOST_TOKEN_RE.fullmatch(previous_host):
+        raise FleetStateError(f"invalid previous_host {previous_host!r}")
 
     nats_seq = rec.get("nats_seq")
     if not _is_nonneg_int(nats_seq):
@@ -166,10 +533,14 @@ def validate_state_record(rec: Any) -> dict[str, Any]:
     updated_by = rec.get("updated_by", "")
     if not isinstance(updated_by, str):
         raise FleetStateError("updated_by must be a string")
+    if _has_unsafe_chars(updated_by):
+        raise FleetStateError("updated_by contains unsafe characters")
 
     reason = rec.get("reason", "")
     if not isinstance(reason, str):
         raise FleetStateError("reason must be a string")
+    if _has_unsafe_chars(reason):
+        raise FleetStateError("reason contains unsafe characters")
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -225,107 +596,185 @@ def validate_interactive_target(
 
 
 def _ensure_private_dir(path: Path) -> Path:
-    path = Path(path)
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    st = os.lstat(path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise FleetStateError(f"{path}: state directory must be a real directory, not a symlink")
-    uid = os.geteuid()
-    if st.st_uid != uid:
-        raise FleetStateError(f"{path}: state directory owned by uid {st.st_uid} (expected {uid})")
-    if st.st_mode & 0o077:
-        os.chmod(path, 0o700)
-    return path
+    fd = _open_dir_nofollow(path, str(path), create=True, check_owner=True, chmod_private=True)
+    _safe_close(fd)
+    return Path(path)
 
 
-def _read_private_json(path: Path, *, max_bytes: int, check_mode: bool = True) -> dict[str, Any] | None:
+def _read_private_json_at(
+    dir_fd: int,
+    name: str,
+    *,
+    label: str,
+    max_bytes: int,
+    check_mode: bool = True,
+) -> dict[str, Any] | None:
+    if not name or name in (".", "..") or "/" in name or _has_unsafe_chars(name):
+        raise FleetStateError(f"{label}: invalid file name")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd: int | None = None
     try:
-        lst = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise FleetStateError(f"{path}: {exc.strerror or exc}") from exc
-    if stat.S_ISLNK(lst.st_mode):
-        raise FleetStateError(f"{path}: refusing symlink")
-    if not stat.S_ISREG(lst.st_mode):
-        raise FleetStateError(f"{path}: not a regular file")
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise FleetStateError(f"{path}: refusing symlink (ELOOP)") from exc
-        raise FleetStateError(f"{path}: {exc.strerror or exc}") from exc
-
-    try:
+        try:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FleetStateError(f"{label}: refusing symlink (ELOOP)") from exc
+            raise FleetStateError(f"{label}: {exc.strerror or exc}") from exc
         st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise FleetStateError(f"{label}: refusing symlink")
         if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            raise FleetStateError(f"{path}: not a regular file")
+            raise FleetStateError(f"{label}: not a regular file")
         if check_mode:
             if st.st_uid != os.geteuid():
-                os.close(fd)
-                raise FleetStateError(f"{path}: unsafe owner uid {st.st_uid}")
+                raise FleetStateError(f"{label}: unsafe owner uid {st.st_uid}")
             if st.st_mode & 0o022:
-                os.close(fd)
                 raise FleetStateError(
-                    f"{path}: unsafe permissions {stat.S_IMODE(st.st_mode):04o}"
+                    f"{label}: unsafe permissions {stat.S_IMODE(st.st_mode):04o}"
                 )
-        with os.fdopen(fd, "rb") as fh:
-            raw = fh.read(max_bytes + 1)
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
     except FleetStateError:
         raise
     except OSError as exc:
-        raise FleetStateError(f"{path}: read failed: {exc.strerror or exc}") from exc
+        raise FleetStateError(f"{label}: read failed: {exc.strerror or exc}") from exc
+    finally:
+        _safe_close(fd)
 
     if len(raw) > max_bytes:
-        raise FleetStateError(f"{path}: exceeds maximum size ({max_bytes} bytes)")
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise FleetStateError(f"{path}: invalid JSON ({exc})") from exc
+        raise FleetStateError(f"{label}: exceeds maximum size ({max_bytes} bytes)")
+    obj = _loads_strict_json(raw, max_bytes=max_bytes, label=label)
     if not isinstance(obj, dict):
-        raise FleetStateError(f"{path}: expected JSON object")
+        raise FleetStateError(f"{label}: expected JSON object")
     return obj
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    parent = _ensure_private_dir(path.parent)
-    payload = (json.dumps(data, indent=2, sort_keys=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=str(parent), prefix=f".{path.name}.")
-    tmp_path = Path(tmp_name)
+def _read_private_json(path: Path, *, max_bytes: int, check_mode: bool = True) -> dict[str, Any] | None:
+    if not isinstance(path, (str, Path)):
+        raise FleetStateError("path must be a Path or str")
+    target = Path(_validate_path_str(str(path), str(path), require_abs=True))
+    name = target.name
+    if not name or name in (".", "..") or "/" in name:
+        raise FleetStateError(f"{target}: invalid file name")
+    dir_fd: int | None = None
     try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-        os.chmod(path, 0o600)
+        try:
+            dir_fd = _open_dir_nofollow(target.parent, str(target), create=False, check_owner=check_mode)
+        except FileNotFoundError:
+            return None
+        return _read_private_json_at(
+            dir_fd,
+            name,
+            label=str(target),
+            max_bytes=max_bytes,
+            check_mode=check_mode,
+        )
+    finally:
+        _safe_close(dir_fd)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    if not isinstance(path, (str, Path)):
+        raise FleetStateError("path must be a Path or str")
+    target = Path(_validate_path_str(str(path), str(path), require_abs=True))
+    name = target.name
+    if not name or name in (".", "..") or "/" in name:
+        raise FleetStateError(f"{target}: invalid target filename")
+    _check_no_lone_surrogates(data, str(target))
+    try:
+        payload = (json.dumps(data, indent=2, sort_keys=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeEncodeError) as exc:
+        raise FleetStateError(f"{target}: cannot serialize JSON ({exc})") from exc
+
+    dir_fd = _open_dir_nofollow(target.parent, str(target.parent), create=True, check_owner=True, chmod_private=True)
+    tmp_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC
+    fd: int | None = None
+    tmp_name = ""
+    try:
+        for _ in range(16):
+            candidate_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex[:16]}.tmp"
+            try:
+                fd = os.open(candidate_name, tmp_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = candidate_name
+                break
+            except FileExistsError:
+                continue
+        if fd is None:
+            raise FleetStateError(f"{target}: could not allocate unique temp file")
+
+        os.fchmod(fd, 0o600)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise FleetStateError(f"{target}: short write")
+            written += n
+        os.fsync(fd)
+        close_fd = fd
+        fd = None
+        os.close(close_fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = ""
+        os.fsync(dir_fd)
     except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
+        _safe_close(fd)
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
         raise
+    finally:
+        _safe_close(dir_fd)
 
 
 @contextlib.contextmanager
 def _state_lock(state_dir: Path) -> Iterator[None]:
-    sdir = _ensure_private_dir(state_dir)
-    lock_path = sdir / ".interactive-host.lock"
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not isinstance(state_dir, (str, Path)):
+        raise FleetStateError("state_dir must be a Path or str")
+    sdir = Path(_validate_path_str(str(state_dir), str(state_dir), require_abs=True))
+    dir_fd = _open_dir_nofollow(sdir, str(sdir), create=True, check_owner=True, chmod_private=True)
+    lock_name = ".interactive-host.lock"
+    lock_path = sdir / lock_name
+    lock_flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    fd: int | None = None
+    locked = False
     try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise FleetStateError(f"{lock_path}: cannot open lock: {exc.strerror or exc}") from exc
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            fd = os.open(lock_name, lock_flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FleetStateError(f"{lock_path}: refusing symlink lockfile (ELOOP)") from exc
+            raise FleetStateError(f"{lock_path}: cannot open lock: {exc.strerror or exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FleetStateError(f"{lock_path}: lockfile is not a regular file")
+            if st.st_uid != os.geteuid():
+                raise FleetStateError(f"{lock_path}: unsafe lockfile owner uid {st.st_uid}")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        except FleetStateError:
+            raise
+        except OSError as exc:
+            raise FleetStateError(f"{lock_path}: cannot lock: {exc.strerror or exc}") from exc
+        yield
     finally:
-        os.close(fd)
+        if locked and fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        _safe_close(fd)
+        _safe_close(dir_fd)
 
 
 def read_mirror(
@@ -422,6 +871,47 @@ def build_state_record(
 # Optional NATS coord.sock adapter (graceful degradation when unavailable)
 # ---------------------------------------------------------------------------
 
+def _read_coord_config(
+    *,
+    home: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, Path | None, bool]:
+    """Return (coord_config_dict_or_None, resolved_home_or_None, had_explicit_config)."""
+    env = environ if environ is not None else os.environ
+    cfg_raw = env.get("ADE_COORD_CONFIG")
+    cfg_path: Path | None = None
+    resolved_home: Path | None = None
+    had_explicit_config = cfg_raw is not None and cfg_raw != ""
+    if had_explicit_config:
+        cfg_path = _expand_user_path(cfg_raw, home=home, environ=env, label="ADE_COORD_CONFIG")
+    else:
+        marker_raw = env.get("ADE_COORD_ENROLLMENT_MARKER")
+        if marker_raw is not None and marker_raw != "":
+            marker_path = _expand_user_path(
+                marker_raw, home=home, environ=env, label="ADE_COORD_ENROLLMENT_MARKER"
+            )
+        else:
+            resolved_home = _safe_home(home=home, environ=env)
+            marker_path = resolved_home / ".local" / "state" / "ade-coord" / "enrollment.json"
+        try:
+            marker_data = _read_private_json(marker_path, max_bytes=MAX_STATE_BYTES, check_mode=False)
+        except FleetStateError:
+            marker_data = None
+        raw_cfg = marker_data.get("config") if marker_data is not None else None
+        if isinstance(raw_cfg, str) and raw_cfg:
+            try:
+                cfg_path = _expand_user_path(raw_cfg, home=home, environ=env, label="enrollment.config")
+            except FleetStateError:
+                cfg_path = None
+    if cfg_path is None:
+        return None, resolved_home, had_explicit_config
+    try:
+        cfg_data = _read_private_json(cfg_path, max_bytes=MAX_STATE_BYTES, check_mode=False)
+    except FleetStateError:
+        return None, resolved_home, had_explicit_config
+    return cfg_data, resolved_home, had_explicit_config
+
+
 def resolve_coord_sock(
     *,
     sock_path: Path | None = None,
@@ -429,29 +919,32 @@ def resolve_coord_sock(
     environ: dict[str, str] | None = None,
 ) -> Path | None:
     if sock_path is not None:
-        return Path(sock_path)
+        if not isinstance(sock_path, (str, Path)):
+            raise FleetStateError("sock_path must be a Path or str")
+        return _expand_user_path(str(sock_path), home=home, environ=environ, label="sock_path")
     env = environ if environ is not None else os.environ
-    explicit = (env.get("ADE_FLEET_COORD_SOCK") or "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    h = home or Path.home()
-    marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(h / ".local/state/ade-coord/enrollment.json"))
-    cfg_path = env.get("ADE_COORD_CONFIG")
-    if not cfg_path and marker.is_file():
-        try:
-            cfg_path = json.loads(marker.read_text(encoding="utf-8")).get("config")
-        except (OSError, ValueError, AttributeError):
-            cfg_path = None
-    if cfg_path:
-        try:
-            cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-            st_dir = cfg_data.get("state_dir")
-            if isinstance(st_dir, str) and Path(st_dir).is_absolute():
-                return Path(st_dir) / "coord.sock"
-        except (OSError, ValueError, AttributeError):
-            pass
-    default_sock = h / ".local/state/ade-coord/coord.sock"
-    return default_sock if default_sock.exists() else None
+    explicit = env.get("ADE_FLEET_COORD_SOCK")
+    if explicit is not None and explicit != "":
+        return _expand_user_path(explicit, home=home, environ=env, label="ADE_FLEET_COORD_SOCK")
+    cfg_data, resolved_home, had_explicit_config = _read_coord_config(home=home, environ=env)
+    if cfg_data is not None:
+        st_dir = cfg_data.get("state_dir")
+        if isinstance(st_dir, str) and st_dir:
+            try:
+                valid_st_dir = _validate_path_str(st_dir, "coord.state_dir", require_abs=True)
+                return Path(valid_st_dir) / "coord.sock"
+            except FleetStateError:
+                pass
+    if had_explicit_config:
+        return None
+    if resolved_home is None:
+        resolved_home = _safe_home(home=home, environ=env)
+    default_sock = resolved_home / ".local" / "state" / "ade-coord" / "coord.sock"
+    try:
+        os.lstat(default_sock)
+        return default_sock
+    except OSError:
+        return None
 
 
 def _resolve_coord_generation(
@@ -459,25 +952,16 @@ def _resolve_coord_generation(
     home: Path | None = None,
     environ: dict[str, str] | None = None,
 ) -> str | int | None:
-    env = os.environ if environ is None else environ
-    h = home or Path.home()
-    marker = Path(env.get("ADE_COORD_ENROLLMENT_MARKER") or str(h / ".local/state/ade-coord/enrollment.json"))
-    cfg_path = env.get("ADE_COORD_CONFIG")
-    if not cfg_path and marker.is_file():
-        try:
-            cfg_path = json.loads(marker.read_text(encoding="utf-8")).get("config")
-        except (OSError, ValueError, AttributeError):
-            cfg_path = None
-    if cfg_path:
-        try:
-            cfg_data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-            gen = cfg_data.get("generation")
-            if isinstance(gen, str) and gen.strip():
-                return gen.strip()
-            if isinstance(gen, int) and not isinstance(gen, bool):
-                return gen
-        except (OSError, ValueError, AttributeError):
-            pass
+    cfg_data, _resolved_home, _had_explicit_config = _read_coord_config(home=home, environ=environ)
+    if cfg_data is None:
+        return None
+    gen = cfg_data.get("generation")
+    if isinstance(gen, str):
+        if gen and gen == gen.strip() and not _has_unsafe_chars(gen) and len(gen) <= 128:
+            return gen
+        return None
+    if isinstance(gen, int) and not isinstance(gen, bool):
+        return gen
     return None
 
 
@@ -493,27 +977,32 @@ class CoordFleetClient:
         environ: dict[str, str] | None = None,
     ) -> None:
         self._explicit_sock = sock_path
-        self._timeout_s = timeout_s
+        self._timeout_s = _validate_timeout_s(timeout_s)
         self._home = home
         self._environ = environ
 
     def _call(self, command: str, body: dict[str, Any]) -> tuple[Any, str | None]:
+        timeout_s = _validate_timeout_s(self._timeout_s)
         sock_path = resolve_coord_sock(
             sock_path=self._explicit_sock, home=self._home, environ=self._environ
         )
         if sock_path is None:
             return None, "coord_unavailable"
+        parent_fd: int | None = None
         try:
-            pst = os.lstat(sock_path.parent)
-            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.geteuid():
+            parent_fd = _open_dir_nofollow(sock_path.parent, str(sock_path.parent), check_owner=True)
+            sock_name = sock_path.name
+            if not sock_name or sock_name in (".", "..") or "/" in sock_name or _has_unsafe_chars(sock_name):
                 return None, "coord_socket_untrusted"
-            sst = os.lstat(sock_path)
+            sst = os.lstat(sock_name, dir_fd=parent_fd)
             if stat.S_ISLNK(sst.st_mode) or not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != os.geteuid():
                 return None, "coord_socket_untrusted"
         except FileNotFoundError:
             return None, "coord_unavailable"
-        except OSError:
+        except (FleetStateError, OSError):
             return None, "coord_socket_untrusted"
+        finally:
+            _safe_close(parent_fd)
 
         req_input = dict(body)
         if "generation" not in req_input:
@@ -521,10 +1010,14 @@ class CoordFleetClient:
             if gen is not None:
                 req_input["generation"] = gen
         envelope = {"command": command, "input": req_input}
-        encoded = (json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            _check_no_lone_surrogates(envelope, "coord request")
+            encoded = (json.dumps(envelope, allow_nan=False) + "\n").encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            return None, "coord_error"
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(self._timeout_s)
+            sock.settimeout(timeout_s)
             sock.connect(str(sock_path))
             sock.sendall(encoded)
             chunks: list[bytes] = []
@@ -540,14 +1033,21 @@ class CoordFleetClient:
                 if b"\n" in chunk:
                     break
             raw = b"".join(chunks)
-            line = raw.split(b"\n", 1)[0]
-            if not raw.endswith(b"\n") or not line:
+            if not raw.endswith(b"\n"):
                 return None, "coord_bad_response"
-            data = json.loads(line.decode("utf-8"))
-            if not isinstance(data, dict) or "ok" not in data:
+            line, rest = raw.split(b"\n", 1)
+            if not line or rest:
+                return None, "coord_bad_response"
+            try:
+                data = _loads_strict_json(line, max_bytes=MAX_IPC_BYTES, label="coord response")
+            except FleetStateError:
+                return None, "coord_bad_response"
+            if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
                 return None, "coord_bad_response"
             if not data["ok"]:
-                code = str((data.get("error") or {}).get("code") or "UNKNOWN")
+                err_obj = data.get("error")
+                raw_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                code = _sanitize_ipc_code(raw_code)
                 if code in ("CAS_CONFLICT", "WRONG_LAST_SEQUENCE", "CONFLICT"):
                     raise FleetStateConflictError(f"NATS CAS conflict ({code})")
                 return None, f"coord_error:{code}"
@@ -556,10 +1056,11 @@ class CoordFleetClient:
             raise
         except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
             return None, "coord_unavailable"
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError, OverflowError):
             return None, "coord_error"
         finally:
-            sock.close()
+            with contextlib.suppress(OSError):
+                sock.close()
 
     def daemon_available(self) -> bool:
         """Probe a local-only daemon verb without depending on broker health."""
@@ -755,8 +1256,14 @@ def validate_beacon(
     Returns ``(ok, reason)`` where reason is ``"ok"``, ``"invalid_beacon"``,
     ``"missing_ts"``, ``"invalid_ts"``, ``"clock_skew"``, or ``"stale_beacon"``.
     """
+    stale_limit = _coerce_nonneg_finite_float(stale_s, "stale_s")
+    skew_limit = _coerce_nonneg_finite_float(skew_s, "skew_s")
     if not isinstance(beacon, dict):
         return False, "invalid_beacon"
+    if "host" in beacon:
+        b_host = beacon.get("host")
+        if not isinstance(b_host, str) or _has_unsafe_chars(b_host) or not _HOST_TOKEN_RE.fullmatch(b_host):
+            return False, "invalid_beacon"
     raw_ts = beacon.get("ts")
     if not isinstance(raw_ts, str) or not raw_ts.strip():
         return False, "missing_ts"
@@ -764,24 +1271,36 @@ def validate_beacon(
         ts_dt = parse_utc_ts(raw_ts)
     except ValueError:
         return False, "invalid_ts"
-    ref = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
-    age_s = (ref - ts_dt).total_seconds()
-    if age_s < -float(skew_s):
+    if not isinstance(now_utc, datetime):
+        return False, "invalid_ts"
+    try:
+        ref = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+        age_s = (ref - ts_dt).total_seconds()
+    except (ValueError, OverflowError):
+        return False, "invalid_ts"
+    if not math.isfinite(age_s):
+        return False, "invalid_ts"
+    if age_s < -skew_limit:
         return False, "clock_skew"
-    if age_s > float(stale_s):
+    if age_s > stale_limit:
         return False, "stale_beacon"
     return True, "ok"
 
 
 def beacon_age_seconds(beacon: Any, now_utc: datetime) -> float | None:
-    if not isinstance(beacon, dict):
+    if not isinstance(beacon, dict) or not isinstance(now_utc, datetime):
         return None
+    if "host" in beacon:
+        b_host = beacon.get("host")
+        if not isinstance(b_host, str) or _has_unsafe_chars(b_host) or not _HOST_TOKEN_RE.fullmatch(b_host):
+            return None
     try:
         ts_dt = parse_utc_ts(beacon.get("ts"))
-    except ValueError:
+        ref = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+        age = round((ref - ts_dt).total_seconds(), 2)
+    except (ValueError, OverflowError):
         return None
-    ref = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
-    return round((ref - ts_dt).total_seconds(), 2)
+    return age if math.isfinite(age) else None
 
 
 def read_local_beacon(
@@ -817,7 +1336,7 @@ def write_cached_beacon(
     home: Path | None = None,
     environ: dict[str, str] | None = None,
 ) -> Path:
-    if not _HOST_TOKEN_RE.fullmatch(host):
+    if not isinstance(host, str) or not _HOST_TOKEN_RE.fullmatch(host):
         raise FleetStateError(f"invalid host name for beacon cache: {host!r}")
     if not isinstance(beacon, dict):
         raise FleetStateError("beacon must be a JSON object")
@@ -834,26 +1353,43 @@ def read_cached_beacons(
     environ: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     cdir = beacons_cache_dir(state_dir=state_dir, home=home, environ=environ)
-    if not cdir.is_dir():
-        return {}
+    dir_fd: int | None = None
     out: dict[str, dict[str, Any]] = {}
     try:
-        entries = sorted(cdir.iterdir())
-    except OSError:
-        return {}
-    for entry in entries:
-        if not entry.name.endswith(".json") or entry.name.startswith("."):
-            continue
-        host = entry.stem
-        if not _HOST_TOKEN_RE.fullmatch(host):
-            continue
         try:
-            obj = _read_private_json(entry, max_bytes=MAX_BEACON_BYTES, check_mode=True)
-        except FleetStateError:
-            continue
-        if obj is not None:
+            dir_fd = _open_dir_nofollow(cdir, str(cdir), create=False, check_owner=True)
+        except (FileNotFoundError, FleetStateError, OSError):
+            return {}
+        try:
+            names = sorted(os.listdir(dir_fd))
+        except OSError:
+            return {}
+        for name in names:
+            if not name.endswith(".json") or name.startswith(".") or _has_unsafe_chars(name):
+                continue
+            host = name[:-5]
+            if not _HOST_TOKEN_RE.fullmatch(host):
+                continue
+            try:
+                obj = _read_private_json_at(
+                    dir_fd,
+                    name,
+                    label=str(cdir / name),
+                    max_bytes=MAX_BEACON_BYTES,
+                    check_mode=True,
+                )
+            except FleetStateError:
+                continue
+            if obj is None:
+                continue
+            if "host" in obj:
+                b_host = obj.get("host")
+                if not isinstance(b_host, str) or _has_unsafe_chars(b_host) or not _HOST_TOKEN_RE.fullmatch(b_host):
+                    continue
             out[host] = obj
-    return out
+        return out
+    finally:
+        _safe_close(dir_fd)
 
 
 # ---------------------------------------------------------------------------
@@ -881,25 +1417,54 @@ def build_lease_record(
         raise FleetStateError(f"invalid lease caller_host: {caller_host!r}")
     if not isinstance(lease_id, str) or not _LEASE_ID_RE.fullmatch(lease_id):
         raise FleetStateError(f"invalid lease_id: {lease_id!r}")
-    if phase not in LEASE_PHASES:
+    if not isinstance(phase, str) or phase not in LEASE_PHASES:
         raise FleetStateError(f"invalid lease phase: {phase!r}")
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    created = t_ms if created_at_ms is None else int(created_at_ms)
-    expires = t_ms if phase == "released" else t_ms + max(1_000, int(ttl_ms))
+    if not isinstance(slice_name, str):
+        raise FleetStateError("slice_name must be a string")
+    if _has_unsafe_chars(slice_name):
+        raise FleetStateError("slice_name contains unsafe characters")
+    t_ms = int(time.time() * 1000) if now_ms is None else _require_nonneg_int(now_ms, "now_ms")
+    created = t_ms if created_at_ms is None else _require_nonneg_int(created_at_ms, "created_at_ms")
+    spawned = None if spawned_at_ms is None else _require_nonneg_int(spawned_at_ms, "spawned_at_ms")
+    ttl = _require_nonneg_int(ttl_ms, "ttl_ms")
+    expires = t_ms if phase == "released" else t_ms + max(1_000, ttl)
+
+    norm_agent_id: str | None = None
+    if agent_id is not None:
+        if not isinstance(agent_id, str):
+            raise FleetStateError("agent_id must be a string or None")
+        if _has_unsafe_chars(agent_id):
+            raise FleetStateError("agent_id contains unsafe characters")
+        if len(agent_id) > 128:
+            raise FleetStateError("agent_id exceeds maximum length")
+        if agent_id.strip():
+            if agent_id != agent_id.strip():
+                raise FleetStateError("agent_id must not have outer whitespace")
+            norm_agent_id = agent_id
+
     rec: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "lease_id": lease_id,
         "host": host,
         "caller_host": caller_host,
-        "slice": str(slice_name or "")[:128],
+        "slice": slice_name[:128],
         "phase": phase,
         "created_at_ms": created,
-        "spawned_at_ms": int(spawned_at_ms) if spawned_at_ms is not None else None,
-        "agent_id": str(agent_id) if isinstance(agent_id, str) and agent_id.strip() else None,
+        "spawned_at_ms": spawned,
+        "agent_id": norm_agent_id,
         "expires_at_ms": expires,
     }
-    if isinstance(admit_reservation_id, str) and admit_reservation_id.strip():
-        rec["admit_reservation_id"] = admit_reservation_id.strip()
+    if admit_reservation_id is not None:
+        if not isinstance(admit_reservation_id, str):
+            raise FleetStateError("admit_reservation_id must be a string or None")
+        if _has_unsafe_chars(admit_reservation_id):
+            raise FleetStateError("admit_reservation_id contains unsafe characters")
+        if len(admit_reservation_id) > 128:
+            raise FleetStateError("admit_reservation_id exceeds maximum length")
+        if admit_reservation_id.strip():
+            if admit_reservation_id != admit_reservation_id.strip():
+                raise FleetStateError("admit_reservation_id must not have outer whitespace")
+            rec["admit_reservation_id"] = admit_reservation_id
     return rec
 
 
@@ -917,36 +1482,55 @@ def lease_counts_against_host(
     (`phase == "spawned"` AND (`agent_id in beacon.running_agent_ids` OR
      `beacon.agent_census_ts_ms >= spawned_at_ms + skew_ms`)).
     """
+    skew_i = _require_nonneg_int(skew_ms, "skew_ms")
+    t_ms = int(time.time() * 1000) if now_ms is None else _require_nonneg_int(now_ms, "now_ms")
     if not isinstance(lease, dict):
         return False
     phase = lease.get("phase")
-    if phase not in ("launching", "spawned"):
+    if not isinstance(phase, str) or phase not in ("launching", "spawned"):
         return False
-    exp = lease.get("expires_at_ms")
-    if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+    if "host" in lease:
+        lh = lease.get("host")
+        if not isinstance(lh, str) or not _LEASE_HOST_RE.fullmatch(lh):
+            return False
+    if "caller_host" in lease:
+        lc = lease.get("caller_host")
+        if not isinstance(lc, str) or not _LEASE_HOST_RE.fullmatch(lc):
+            return False
+    if "lease_id" in lease:
+        lid = lease.get("lease_id")
+        if not isinstance(lid, str) or not _LEASE_ID_RE.fullmatch(lid):
+            return False
+    exp_ms = _finite_ms(lease.get("expires_at_ms"))
+    if exp_ms is None:
         return False
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    if t_ms > int(exp):
+    if t_ms > exp_ms:
         return False
     if phase == "launching" and isinstance(beacon, dict):
         admit_rid = lease.get("admit_reservation_id")
         res_ids = beacon.get("reserved_reservation_ids")
-        if isinstance(admit_rid, str) and admit_rid and isinstance(res_ids, list) and admit_rid in res_ids:
+        if (
+            isinstance(admit_rid, str)
+            and admit_rid
+            and not _has_unsafe_chars(admit_rid)
+            and isinstance(res_ids, list)
+            and admit_rid in res_ids
+        ):
             return False
     if phase == "spawned" and isinstance(beacon, dict):
         aid = lease.get("agent_id")
         running_ids = beacon.get("running_agent_ids")
-        if isinstance(aid, str) and aid and isinstance(running_ids, list) and aid in running_ids:
-            return False
-        census_ts = beacon.get("agent_census_ts_ms")
-        spawned_at = lease.get("spawned_at_ms")
         if (
-            isinstance(census_ts, (int, float))
-            and not isinstance(census_ts, bool)
-            and isinstance(spawned_at, (int, float))
-            and not isinstance(spawned_at, bool)
-            and int(census_ts) >= int(spawned_at) + int(skew_ms)
+            isinstance(aid, str)
+            and aid
+            and not _has_unsafe_chars(aid)
+            and isinstance(running_ids, list)
+            and aid in running_ids
         ):
+            return False
+        census_ms = _finite_ms(beacon.get("agent_census_ts_ms"))
+        spawned_ms = _finite_ms(lease.get("spawned_at_ms"))
+        if census_ms is not None and spawned_ms is not None and census_ms >= spawned_ms + skew_i:
             return False
     return True
 
@@ -959,9 +1543,10 @@ def count_active_pending_leases(
     skew_ms: int = BEACON_CENSUS_SKEW_MS,
 ) -> dict[str, int]:
     """Sum deduplicated active pending leases per host for `ade_fleet_router.select_host_for_slice`."""
+    skew_i = _require_nonneg_int(skew_ms, "skew_ms")
+    t_ms = int(time.time() * 1000) if now_ms is None else _require_nonneg_int(now_ms, "now_ms")
     if not leases:
         return {}
-    t_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     bmap = beacons or {}
     # Deduplicate by (host, caller_host, lease_id), keeping the latest record if duplicates appear.
     by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -971,12 +1556,19 @@ def count_active_pending_leases(
         h = item.get("host")
         c = item.get("caller_host")
         lid = item.get("lease_id")
-        if not (isinstance(h, str) and isinstance(c, str) and isinstance(lid, str)):
+        if not (
+            isinstance(h, str)
+            and _LEASE_HOST_RE.fullmatch(h)
+            and isinstance(c, str)
+            and _LEASE_HOST_RE.fullmatch(c)
+            and isinstance(lid, str)
+            and _LEASE_ID_RE.fullmatch(lid)
+        ):
             continue
         by_key[(h, c, lid)] = item
     counts: dict[str, int] = {}
     for (host, _caller, _lid), rec in by_key.items():
-        if lease_counts_against_host(rec, bmap.get(host), t_ms, skew_ms=skew_ms):
+        if lease_counts_against_host(rec, bmap.get(host), t_ms, skew_ms=skew_i):
             counts[host] = counts.get(host, 0) + 1
     return counts
 

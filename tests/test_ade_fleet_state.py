@@ -269,3 +269,387 @@ def test_validate_beacon_bounds():
     assert fs.validate_beacon({}, now) == (False, "missing_ts")
     assert fs.validate_beacon({"ts": "2026-12-06T14:00:00"}, now) == (False, "invalid_ts")
     assert fs.validate_beacon("bad", now) == (False, "invalid_beacon")
+
+
+def test_safe_home_and_expand_user_path_guards(tmp_path: Path):
+    bad_homes = [
+        "",
+        "   ",
+        f" {tmp_path}",
+        f"{tmp_path} ",
+        "relative/home",
+        f"{tmp_path}/\x00bad",
+        f"{tmp_path}/\nbad",
+        f"{tmp_path}/\u202ebad",
+        f"{tmp_path}/\ud800bad",
+        f"{tmp_path}/\u2028bad",
+        f"{tmp_path}/\u2029bad",
+    ]
+    with pytest.raises(fs.FleetStateError, match="HOME is unset"):
+        fs.default_state_dir(environ={})
+    with pytest.raises(fs.FleetStateError, match="HOME is unset"):
+        fs.default_lw_state_dir(environ={})
+    with pytest.raises(fs.FleetStateError, match="HOME is unset"):
+        fs.resolve_coord_sock(environ={})
+    with pytest.raises(fs.FleetStateError, match="HOME is unset"):
+        fs._resolve_coord_generation(environ={})
+
+    for bad in bad_homes:
+        env = {"HOME": bad}
+        with pytest.raises(fs.FleetStateError):
+            fs.default_state_dir(environ=env)
+        with pytest.raises(fs.FleetStateError):
+            fs.default_lw_state_dir(environ=env)
+        with pytest.raises(fs.FleetStateError):
+            fs.resolve_coord_sock(environ=env)
+        with pytest.raises(fs.FleetStateError):
+            fs._resolve_coord_generation(environ=env)
+
+    base_env = {"HOME": str(tmp_path)}
+    bad_overrides = ["~other/dir", "~//dir", "~/", "rel/dir", f" {tmp_path}", f"{tmp_path} ", f"{tmp_path}/\x00"]
+    for bad in bad_overrides:
+        with pytest.raises(fs.FleetStateError):
+            fs.default_state_dir(environ={**base_env, "ADE_FLEET_STATE_DIR": bad})
+        with pytest.raises(fs.FleetStateError):
+            fs.default_lw_state_dir(environ={**base_env, "LW_STATE_DIR": bad})
+        with pytest.raises(fs.FleetStateError):
+            fs.resolve_coord_sock(environ={**base_env, "ADE_FLEET_COORD_SOCK": bad})
+
+    assert fs.default_state_dir(home=tmp_path, environ={}) == tmp_path / ".local" / "state" / "djbclark-ade" / "fleet"
+    assert fs.default_lw_state_dir(home=tmp_path, environ={}) == tmp_path / ".local" / "state" / "load-watch"
+    assert fs.default_state_dir(environ={**base_env, "ADE_FLEET_STATE_DIR": "~/custom"}) == tmp_path / "custom"
+    assert fs.default_lw_state_dir(home=tmp_path, environ={"LW_STATE_DIR": "~/lw"}) == tmp_path / "lw"
+
+
+def test_loads_strict_json_guards(monkeypatch: pytest.MonkeyPatch):
+    assert fs._loads_strict_json(b'{"a": "\\ud83d\\ude00"}', max_bytes=128) == {"a": "\U0001f600"}
+    assert fs._loads_strict_json(b'{"ok": true, "s": "' + b"[" * 100 + b'"}', max_bytes=256) == {
+        "ok": True,
+        "s": "[" * 100,
+    }
+    assert fs._loads_strict_json(b'{"ok": true}', max_bytes=12) == {"ok": True}
+    with pytest.raises(fs.FleetStateError, match="exceeds maximum size"):
+        fs._loads_strict_json(b'{"ok": true}', max_bytes=11)
+    for bad_max in (True, False, 0, -5):
+        with pytest.raises(fs.FleetStateError, match="max_bytes"):
+            fs._loads_strict_json(b"{}", max_bytes=bad_max)
+    for bad_raw in (
+        b'{"a": 1, "a": 2}',
+        b'{"a": 1, "\\u0061": 2}',
+        b'{"n": NaN}',
+        b'{"n": Infinity}',
+        b'{"n": -Infinity}',
+        b'{"n": 1e999}',
+        b'{"n": -1e999}',
+        b'"\\ud800"',
+        b'{"k": "\\udc00"}',
+        b'{"\\ud800": 1}',
+        b'["\\udfff"]',
+        b"[" * 2000 + b"]" * 2000,
+        b"\xff\xfe",
+    ):
+        with pytest.raises(fs.FleetStateError):
+            fs._loads_strict_json(bad_raw, max_bytes=32768)
+
+    def raise_recursion(*_args, **_kwargs):
+        raise RecursionError("simulated deep recursion")
+
+    monkeypatch.setattr(json, "loads", raise_recursion)
+    with pytest.raises(fs.FleetStateError, match="invalid JSON"):
+        fs._loads_strict_json(b"{}", max_bytes=128)
+
+
+def test_read_private_json_and_coord_discovery_guards(tmp_path: Path):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(real_dir)
+    real_file = real_dir / "cfg.json"
+    real_file.write_text(json.dumps({"state_dir": str(real_dir), "generation": "gen_ok"}), encoding="utf-8")
+    os.chmod(real_file, 0o600)
+
+    # Symlink ancestor rejected
+    with pytest.raises(fs.FleetStateError, match="symlink"):
+        fs._read_private_json(sym_dir / "cfg.json", max_bytes=4096)
+
+    # FIFO rejected without blocking
+    fifo = real_dir / "pipe.json"
+    os.mkfifo(fifo)
+    with pytest.raises(fs.FleetStateError, match="regular file"):
+        fs._read_private_json(fifo, max_bytes=4096)
+
+    # Non-object JSON rejected
+    arr = real_dir / "arr.json"
+    arr.write_text("[]", encoding="utf-8")
+    os.chmod(arr, 0o600)
+    with pytest.raises(fs.FleetStateError, match="JSON object"):
+        fs._read_private_json(arr, max_bytes=4096)
+
+    # Valid marker -> cfg_path resolves state_dir and generation
+    marker = real_dir / "enrollment.json"
+    marker.write_text(json.dumps({"config": str(real_file)}), encoding="utf-8")
+    os.chmod(marker, 0o600)
+    env = {"HOME": str(tmp_path), "ADE_COORD_ENROLLMENT_MARKER": str(marker)}
+    assert fs.resolve_coord_sock(environ=env) == real_dir / "coord.sock"
+    assert fs._resolve_coord_generation(environ=env) == "gen_ok"
+
+    # Symlinked marker / cfg_path and unsafe generation degrade to None
+    sym_cfg = real_dir / "sym-cfg.json"
+    sym_cfg.symlink_to(real_file)
+    assert fs.resolve_coord_sock(environ={"HOME": str(tmp_path), "ADE_COORD_CONFIG": str(sym_cfg)}) is None
+    assert fs._resolve_coord_generation(environ={"HOME": str(tmp_path), "ADE_COORD_CONFIG": str(sym_cfg)}) is None
+
+    bad_gen = real_dir / "bad-gen.json"
+    bad_gen.write_text(json.dumps({"generation": "bad\ngen"}), encoding="utf-8")
+    os.chmod(bad_gen, 0o600)
+    assert fs._resolve_coord_generation(environ={"HOME": str(tmp_path), "ADE_COORD_CONFIG": str(bad_gen)}) is None
+
+    dup_cfg = real_dir / "dup-cfg.json"
+    dup_cfg.write_text('{"state_dir": "' + str(real_dir) + '", "state_dir": "' + str(real_dir) + '"}', encoding="utf-8")
+    os.chmod(dup_cfg, 0o600)
+    assert fs.resolve_coord_sock(environ={"HOME": str(tmp_path), "ADE_COORD_CONFIG": str(dup_cfg)}) is None
+
+
+def test_atomic_write_json_symlink_ancestors_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    sym_dir = tmp_path / "sym"
+    sym_dir.symlink_to(real_dir)
+
+    # Must refuse symlinked ancestor BEFORE mkdir
+    nested_under_sym = sym_dir / "new-subdir" / "state.json"
+    with pytest.raises(fs.FleetStateError, match="symlink"):
+        fs._atomic_write_json(nested_under_sym, {"ok": True})
+    assert not (real_dir / "new-subdir").exists()
+
+    # Non-finite JSON and lone surrogate refused without leaving temp files
+    target = real_dir / "state.json"
+    for bad_data in ({"x": float("nan")}, {"x": float("inf")}, {"x": "\ud800"}):
+        with pytest.raises(fs.FleetStateError):
+            fs._atomic_write_json(target, bad_data)
+    assert list(real_dir.iterdir()) == []
+
+    # Failed os.replace cleans up temp file via dir_fd
+    def fail_replace(*_args, **_kwargs):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        fs._atomic_write_json(target, {"ok": True})
+    assert list(real_dir.iterdir()) == []
+    monkeypatch.undo()
+
+    # Valid write preserves 0600 without post-replace os.chmod
+    chmod_calls: list[Any] = []
+    real_chmod = os.chmod
+
+    def track_chmod(p, mode, *args, **kwargs):
+        chmod_calls.append(p)
+        return real_chmod(p, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", track_chmod)
+    fs._atomic_write_json(target, {"ok": True})
+    assert chmod_calls == []
+    assert stat.S_IMODE(os.lstat(target).st_mode) == 0o600
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+
+
+def test_state_lock_guards(tmp_path: Path):
+    real_dir = tmp_path / "state"
+    real_dir.mkdir(mode=0o700)
+    sym_dir = tmp_path / "sym"
+    sym_dir.symlink_to(real_dir)
+
+    with pytest.raises(fs.FleetStateError, match="symlink"):
+        with fs._state_lock(sym_dir):
+            pass
+
+    lock_path = real_dir / ".interactive-host.lock"
+    other = tmp_path / "other"
+    other.write_text("", encoding="utf-8")
+    lock_path.symlink_to(other)
+    with pytest.raises(fs.FleetStateError, match="symlink"):
+        with fs._state_lock(real_dir):
+            pass
+    lock_path.unlink()
+
+    os.mkfifo(lock_path)
+    with pytest.raises(fs.FleetStateError, match="regular file"):
+        with fs._state_lock(real_dir):
+            pass
+    lock_path.unlink()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with fs._state_lock(real_dir):
+            assert stat.S_IMODE(os.lstat(lock_path).st_mode) == 0o600
+            raise RuntimeError("boom")
+
+    with fs._state_lock(real_dir):
+        pass
+
+
+def test_coord_fleet_client_hardening():
+    for bad_timeout in (True, False, 0, 0.0, -1.0, float("nan"), float("inf"), 86_400.1, 10**400, "5"):
+        with pytest.raises(fs.FleetStateError, match="timeout_s"):
+            fs.CoordFleetClient(timeout_s=bad_timeout)
+
+    with tempfile.TemporaryDirectory(prefix="af-") as short_dir:
+        base = Path(short_dir)
+        real_dir = base / "real"
+        real_dir.mkdir(mode=0o700)
+        sym_dir = base / "sym"
+        sym_dir.symlink_to(real_dir)
+        sock_path = real_dir / "coord.sock"
+
+        # Symlinked ancestor on sock_path.parent rejected
+        sym_client = fs.CoordFleetClient(sock_path=sym_dir / "coord.sock")
+        assert sym_client._call("daemon stats", {}) == (None, "coord_socket_untrusted")
+
+        raw_replies: list[bytes] = [
+            b'{"ok": true, "ok": false, "result": {}}\n',
+            b'{"ok": true, "result": NaN}\n',
+            b'{"ok": true, "result": 1e999}\n',
+            b'{"ok": true, "result": "\\ud800"}\n',
+            b'{"ok": 1, "result": {}}\n',
+            b'{"ok": false, "error": "not-a-dict"}\n',
+            b'{"ok": false, "error": {"code": "BAD\\u001b\\u202e\\u2028\\u2029' + b"Z" * 100 + b'"}}\n',
+            b"[" * 10000 + b"]" * 10000 + b"\n",
+            b'{"ok": true, "result": {}}\nextra',
+        ]
+        idx = 0
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(16)
+        stop = threading.Event()
+
+        def serve():
+            nonlocal idx
+            srv.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.recv(65536)
+                    if idx < len(raw_replies):
+                        conn.sendall(raw_replies[idx])
+                        idx += 1
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            client = fs.CoordFleetClient(sock_path=sock_path, environ={"ADE_COORD_CONFIG": str(base / "none.json")})
+            for _ in range(5):
+                assert client._call("daemon stats", {}) == (None, "coord_bad_response")
+            assert client._call("daemon stats", {}) == (None, "coord_error:UNKNOWN")
+            res, err = client._call("daemon stats", {})
+            assert res is None
+            assert err == "coord_error:" + ("BAD" + "Z" * 61)
+            assert client._call("daemon stats", {}) == (None, "coord_bad_response")
+            assert client._call("daemon stats", {}) == (None, "coord_bad_response")
+        finally:
+            stop.set()
+            srv.close()
+            t.join(timeout=2)
+
+
+def test_validators_and_cached_beacons_hardening(tmp_path: Path):
+    now = datetime(2026, 12, 6, 14, 0, 0, tzinfo=timezone.utc)
+
+    # parse_utc_ts
+    for bad_ts in ("2026-12-06T14:00:00Z\n", "2026-12-06T14:00:00Z\u202e", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59"):
+        with pytest.raises(ValueError):
+            fs.parse_utc_ts(bad_ts)
+
+    # next_hlc_ms
+    for bad_wall in (True, False, 1.5, "100", -1):
+        with pytest.raises(fs.FleetStateError):
+            fs.next_hlc_ms(0, wall_ms=bad_wall)
+    with pytest.raises(fs.FleetStateError):
+        fs.next_hlc_ms(prev_hlc_ms=True)
+    assert fs.next_hlc_ms(prev_hlc_ms=10**400, wall_ms=100) == 10**400 + 1
+
+    # validate_state_record
+    for patch in (
+        {"schema_version": 1.0},
+        {"schema_version": True},
+        {"nats_seq": True},
+        {"hlc_ms": False},
+        {"previous_host": "bad\u202ehost"},
+        {"updated_by": "bad\ud800user"},
+        {"reason": "bad\x00reason"},
+    ):
+        with pytest.raises(fs.FleetStateError):
+            fs.validate_state_record(dict(_rec(), **patch))
+    assert fs.validate_state_record(dict(_rec(), nats_seq=10**400))["nats_seq"] == 10**400
+
+    # validate_beacon & beacon_age_seconds
+    valid_b = {"host": "bigmac", "ts": "2026-12-06T14:00:00Z"}
+    for bad_param in (True, False, -1.0, float("nan"), float("inf"), 10**400):
+        with pytest.raises(fs.FleetStateError):
+            fs.validate_beacon(valid_b, now, stale_s=bad_param)
+        with pytest.raises(fs.FleetStateError):
+            fs.validate_beacon(valid_b, now, skew_s=bad_param)
+    assert fs.validate_beacon({"host": "bad\x00", "ts": "2026-12-06T14:00:00Z"}, now) == (False, "invalid_beacon")
+    assert fs.validate_beacon({"ts": "9999-12-31T23:59:59-23:59"}, now) == (False, "invalid_ts")
+    assert fs.beacon_age_seconds({"ts": "9999-12-31T23:59:59-23:59"}, now) is None
+    assert fs.beacon_age_seconds({"host": "bad\u202e", "ts": "2026-12-06T14:00:00Z"}, now) is None
+
+    # build_lease_record & lease_counts_against_host
+    for bad_kw in (
+        {"now_ms": True},
+        {"created_at_ms": False},
+        {"spawned_at_ms": True},
+        {"ttl_ms": True},
+        {"phase": []},
+        {"slice_name": "s\nname"},
+        {"agent_id": "a\u202eid"},
+        {"agent_id": " padded "},
+        {"admit_reservation_id": "r\x001"},
+        {"admit_reservation_id": " r1 "},
+    ):
+        kw = dict(lease_id="ls-1", host="vps-hub", caller_host="bigmac", slice_name="s1", phase="launching")
+        kw.update(bad_kw)
+        with pytest.raises(fs.FleetStateError):
+            fs.build_lease_record(**kw)
+
+    assert fs.lease_counts_against_host({"phase": "launching", "expires_at_ms": True}, None, 1000) is False
+    assert fs.lease_counts_against_host({"phase": "launching", "expires_at_ms": float("inf")}, None, 1000) is False
+    assert fs.lease_counts_against_host({"phase": "launching", "expires_at_ms": float("nan")}, None, 1000) is False
+    assert fs.lease_counts_against_host({"phase": "launching", "expires_at_ms": 10**400}, None, 1000) is True
+    assert fs.lease_counts_against_host({"phase": [], "expires_at_ms": 5000}, None, 1000) is False
+    assert fs.lease_counts_against_host({"phase": "launching", "host": "bad\n", "expires_at_ms": 5000}, None, 1000) is False
+    spawned = fs.build_lease_record(
+        lease_id="ls-2", host="vps-hub", caller_host="bigmac", slice_name="s2", phase="spawned", now_ms=1000, spawned_at_ms=1000
+    )
+    assert fs.lease_counts_against_host(spawned, {"agent_census_ts_ms": float("inf")}, 1000) is True
+    assert fs.lease_counts_against_host(spawned, {"agent_census_ts_ms": True}, 1000) is True
+    with pytest.raises(fs.FleetStateError):
+        fs.lease_counts_against_host(spawned, None, now_ms=True)
+    with pytest.raises(fs.FleetStateError):
+        fs.lease_counts_against_host(spawned, None, 1000, skew_ms=True)
+
+    # read_cached_beacons
+    sdir = tmp_path / "cache"
+    bdir = sdir / "beacons"
+    bdir.mkdir(parents=True, mode=0o700)
+    good = bdir / "mac.json"
+    good.write_text(json.dumps({"host": "mac", "ts": "2026-12-06T14:00:00Z"}), encoding="utf-8")
+    os.chmod(good, 0o600)
+    bad_host = bdir / "vps-hub.json"
+    bad_host.write_text(json.dumps({"host": "bad\u202e", "ts": "2026-12-06T14:00:00Z"}), encoding="utf-8")
+    os.chmod(bad_host, 0o600)
+    bad_dup = bdir / "dup.json"
+    bad_dup.write_text('{"ts": "2026-12-06T14:00:00Z", "ts": "2026-12-06T14:00:00Z"}', encoding="utf-8")
+    os.chmod(bad_dup, 0o600)
+    sym_b = bdir / "sym.json"
+    sym_b.symlink_to(good)
+    os.mkfifo(bdir / "fifo.json")
+    assert list(fs.read_cached_beacons(state_dir=sdir).keys()) == ["mac"]
+
+    sym_sdir = tmp_path / "symstate"
+    sym_sdir.symlink_to(sdir)
+    assert fs.read_cached_beacons(state_dir=sym_sdir) == {}
