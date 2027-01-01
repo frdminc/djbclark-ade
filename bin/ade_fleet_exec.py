@@ -14,6 +14,7 @@ import fcntl
 import fnmatch
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -23,8 +24,10 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +42,18 @@ EX_SECURITY = 77
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_SYNC_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_REQUEST_JSON_BYTES = 2 * MAX_SYNC_PAYLOAD_BYTES
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_OVERLAY_BYTES = 1 * 1024 * 1024
+MAX_TIMEOUT_S = 86400.0
 DEFAULT_LEASE_TIMEOUT_S = 45.0
 KILL_GRACE_S = 5.0
 PRESERVED_ENV_DIRS = (".venv", "node_modules", "target", ".gradle")
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 # Extended build-sync secret deny patterns (HIGH-1: closes gaps in config/secret-deny.toml).
 BUILD_SYNC_SECRET_PATTERNS = (
@@ -112,6 +124,268 @@ class FleetExecError(Exception):
         super().__init__(message)
         self.code = code
         self.exit_code = exit_code
+
+
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s\"'<>]+)")
+
+
+def _scrub_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    rest = match.group(2)
+    for sep in ("#", "?"):
+        if sep in rest:
+            rest = rest.split(sep, 1)[0]
+    slash_idx = rest.find("/")
+    if slash_idx == -1:
+        authority, path = rest, ""
+    else:
+        authority, path = rest[:slash_idx], rest[slash_idx:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    elif "@" in path and ":" in authority:
+        host_part, port_part = authority.rsplit(":", 1)
+        if not port_part.isdigit() or ("." not in host_part and host_part.lower() != "localhost" and not host_part.startswith("[")):
+            joined = rest.rsplit("@", 1)[1]
+            s2 = joined.find("/")
+            if s2 == -1:
+                authority, path = joined, ""
+            else:
+                authority, path = joined[:s2], joined[s2:]
+    return f"{scheme}{authority}{path}"
+
+
+def _has_unsafe_path_chars(value: str) -> bool:
+    return any(
+        ch == "\x00"
+        or 0xD800 <= ord(ch) <= 0xDFFF
+        or unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES
+        for ch in value
+    )
+
+
+def _sanitize_error_text(value: Any, *, max_len: int = 200) -> str:
+    raw = str(value)
+    raw = _ANSI_OSC_RE.sub("", raw)
+    raw = _ANSI_CSI_RE.sub("", raw)
+    cleaned = "".join(
+        " " if (0xD800 <= ord(ch) <= 0xDFFF or unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES) else ch
+        for ch in raw
+    )
+    scrubbed = _URL_RE.sub(_scrub_url_match, cleaned)
+    return " ".join(scrubbed.split())[:max_len]
+
+
+def _safe_home() -> Path:
+    raw = os.environ.get("HOME")
+    if not isinstance(raw, str) or not raw or not raw.strip() or raw != raw.strip():
+        raise FleetExecError("INVALID_HOME", "HOME must be set to a valid absolute path", EX_SECURITY)
+    if _has_unsafe_path_chars(raw) or not os.path.isabs(raw):
+        raise FleetExecError("INVALID_HOME", "HOME contains unsafe characters or is relative", EX_SECURITY)
+    return Path(raw)
+
+
+def _expand_user_path(raw: str, *, label: str = "path") -> Path:
+    if not isinstance(raw, str) or not raw or not raw.strip() or raw != raw.strip():
+        raise FleetExecError("INVALID_PATH", f"{label} must be a non-empty path without outer whitespace", EX_SECURITY)
+    if _has_unsafe_path_chars(raw):
+        raise FleetExecError("INVALID_PATH", f"{label} contains unsafe characters", EX_SECURITY)
+    if raw == "~":
+        return _safe_home()
+    if raw.startswith("~/"):
+        rest = raw[2:]
+        if not rest or os.path.isabs(rest) or rest.startswith("\\"):
+            raise FleetExecError("INVALID_PATH", f"{label} contains invalid home-relative path", EX_SECURITY)
+        return _safe_home() / rest
+    if raw.startswith("~"):
+        raise FleetExecError("INVALID_PATH", f"{label} must not use ~user expansion", EX_SECURITY)
+    if not os.path.isabs(raw):
+        raise FleetExecError("INVALID_PATH", f"{label} must be absolute or start with ~/", EX_SECURITY)
+    return Path(raw)
+
+
+def _validate_timeout(value: Any, *, name: str = "timeout", error_code: str = "INVALID_TIMEOUT") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise FleetExecError(error_code, f"{name} must be a finite positive number", 2)
+    try:
+        val = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise FleetExecError(error_code, f"{name} overflows float range", 2) from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_TIMEOUT_S:
+        raise FleetExecError(error_code, f"{name} must be in (0, {MAX_TIMEOUT_S:g}]", 2)
+    return val
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = val
+    return obj
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return val
+
+
+def _reject_lone_surrogates(value: Any) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if not item.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
+                raise ValueError("JSON payload contains lone surrogate")
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _loads_strict_json(raw: str | bytes, *, max_bytes: int = MAX_REQUEST_JSON_BYTES) -> Any:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
+        text = raw.decode("utf-8", errors="strict")
+    elif isinstance(raw, str):
+        if len(raw) > max_bytes:
+            raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
+        if not raw.isascii() and len(raw.encode("utf-8", errors="strict")) > max_bytes:
+            raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
+        text = raw
+    else:
+        raise ValueError("JSON payload must be str or bytes")
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_nonfinite_json_constant,
+            parse_float=_parse_finite_json_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    _reject_lone_surrogates(parsed)
+    return parsed
+
+
+def _read_regular_file_with_stat(
+    path: Path,
+    *,
+    max_bytes: int,
+    error_code: str = "UNSAFE_FILE",
+    too_large_code: str = "FILE_TOO_LARGE",
+) -> tuple[bytes, os.stat_result]:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise FleetExecError(error_code, f"cannot open regular file {path.name!r}: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FleetExecError(error_code, f"refusing non-regular file {path.name!r}", EX_SECURITY)
+        if st.st_size > max_bytes:
+            raise FleetExecError(too_large_code, f"file {path.name!r} exceeds {max_bytes} bytes", EX_SECURITY)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            to_read = min(65536, (max_bytes + 1) - total)
+            chunk = os.read(fd, to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise FleetExecError(too_large_code, f"file {path.name!r} exceeds {max_bytes} bytes", EX_SECURITY)
+            chunks.append(chunk)
+        return b"".join(chunks), st
+    except OSError as exc:
+        raise FleetExecError(error_code, f"failed reading regular file {path.name!r}: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_regular_file_bytes(
+    path: Path,
+    *,
+    max_bytes: int,
+    error_code: str = "UNSAFE_FILE",
+    too_large_code: str = "FILE_TOO_LARGE",
+) -> bytes:
+    data, _st = _read_regular_file_with_stat(
+        path,
+        max_bytes=max_bytes,
+        error_code=error_code,
+        too_large_code=too_large_code,
+    )
+    return data
+
+
+def _atomic_write_bytes_dirfd(
+    target: Path,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    error_code: str = "WRITE_FAILED",
+) -> None:
+    parent = target.parent
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        raise FleetExecError(error_code, f"cannot open target directory for {target.name!r}: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+    tmp_name: str | None = None
+    try:
+        tmp_fd, tmp_full = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=parent)
+        tmp_name = os.path.basename(tmp_full)
+        try:
+            os.fchmod(tmp_fd, mode)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(tmp_fd, view[written:])
+            os.fsync(tmp_fd)
+        finally:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except BaseException as exc:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            raise FleetExecError(error_code, f"atomic write failed for {target.name!r}: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+        raise
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 # Explicit allowlist for non-secret template/public files (honored ONLY for verified regular non-symlink files).
@@ -192,19 +466,40 @@ def _validate_symlink_target(repo_root: Path, rel_path: str, raw_target: str) ->
 
 
 def _git(repo: Path, args: list[str], *, check: bool = True, text: bool = True, input_data: Any = None, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    repo_str = str(repo)
+    if not repo_str or "\x00" in repo_str:
+        raise FleetExecError("INVALID_REPO", "repo path must be non-empty without NUL bytes", 2)
+    if not isinstance(args, list) or not all(isinstance(a, str) and "\x00" not in a for a in args):
+        raise FleetExecError("INVALID_GIT_ARGS", "git arguments must be strings without NUL bytes", 2)
+    timeout_s = _validate_timeout(timeout, name="timeout")
     env = dict(os.environ)
     env["GIT_CONFIG_COUNT"] = "1"
     env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
     env["GIT_CONFIG_VALUE_0"] = "/dev/null"
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=input_data,
-        capture_output=True,
-        text=text,
-        env=env,
-        timeout=timeout,
-        check=check,
-    )
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": text,
+        "env": env,
+        "timeout": timeout_s,
+    }
+    if input_data is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = input_data
+    if text:
+        run_kwargs["encoding"] = "utf-8"
+        run_kwargs["errors"] = "replace"
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_str, *args],
+            check=check,
+            **run_kwargs,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        raise FleetExecError("GIT_FAILED", f"git command failed: {_sanitize_error_text(exc)}", 1) from exc
+    if type(result.returncode) is not int:
+        raise FleetExecError("GIT_FAILED", "git command returned non-integer exit status", 1)
+    return result
 
 
 def screen_worktree_for_sync(
@@ -418,20 +713,48 @@ def screen_unpushed_commits(
     return {"ok": True, "reason": "ok", "unpushed_blob_bytes": total}
 
 
-def build_untracked_tar_bytes(repo_dir: Path, rel_paths: list[str]) -> bytes:
+def build_untracked_tar_bytes(
+    repo_dir: Path,
+    rel_paths: list[str],
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+) -> bytes:
     """Pack filtered regular untracked files into a deterministic tar with mode 0700/0600 only."""
     root = repo_dir.resolve()
     buf = io.BytesIO()
+    total_bytes = 0
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for rel in sorted(rel_paths):
+            if not isinstance(rel, str) or not rel or "\x00" in rel:
+                raise FleetExecError("UNSAFE_FILE", f"invalid untracked path {rel!r}", EX_SECURITY)
+            rel_parts = Path(rel).parts
+            if os.path.isabs(rel) or ".." in rel_parts or any(p.lower() == ".git" for p in rel_parts):
+                raise FleetExecError("UNSAFE_FILE", f"unsafe untracked path {rel!r}", EX_SECURITY)
+            cur = root
+            for comp in rel_parts[:-1]:
+                cur = cur / comp
+                try:
+                    cst = os.lstat(cur)
+                except OSError as exc:
+                    raise FleetExecError("UNSAFE_FILE", f"cannot stat parent for {rel!r}: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+                if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+                    raise FleetExecError("UNSAFE_FILE", f"unsafe parent directory for {rel!r}", EX_SECURITY)
             full = root / rel
-            lst = os.lstat(full)
-            if not stat.S_ISREG(lst.st_mode):
-                raise FleetExecError("UNSAFE_FILE", f"refusing non-regular file {rel}", EX_SECURITY)
-            data = full.read_bytes()
+            remaining = max_total_bytes - total_bytes
+            if remaining < 0:
+                raise FleetExecError("FILE_TOO_LARGE", f"untracked payload exceeds {max_total_bytes} bytes", EX_SECURITY)
+            cap = min(max_file_bytes, remaining)
+            data, st = _read_regular_file_with_stat(
+                full,
+                max_bytes=cap,
+                error_code="UNSAFE_FILE",
+                too_large_code="FILE_TOO_LARGE",
+            )
+            total_bytes += len(data)
             ti = tarfile.TarInfo(name=rel)
             ti.size = len(data)
-            ti.mode = 0o700 if (lst.st_mode & 0o111) else 0o600
+            ti.mode = 0o700 if (st.st_mode & 0o111) else 0o600
             ti.uid = 0
             ti.gid = 0
             ti.uname = ""
@@ -440,51 +763,170 @@ def build_untracked_tar_bytes(repo_dir: Path, rel_paths: list[str]) -> bytes:
     return buf.getvalue()
 
 
-def extract_safe_untracked_tar(shadow_dir: Path, tar_bytes: bytes) -> list[str]:
+def extract_safe_untracked_tar(
+    shadow_dir: Path,
+    tar_bytes: bytes,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+) -> list[str]:
     """Extract only safe regular files (0700/0600) strictly inside shadow_dir, never overwriting .git/."""
     root = shadow_dir.resolve()
     extracted: list[str] = []
-    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            name = member.name
-            while name.startswith("./"):
-                name = name[2:]
-            rel_parts = Path(name).parts
-            if not name or name.startswith("/") or ".." in rel_parts or any(p.lower() == ".git" for p in rel_parts):
-                raise FleetExecError("UNSAFE_TAR", f"unsafe tar entry {member.name!r}", EX_SECURITY)
-            if not member.isreg():
-                raise FleetExecError("UNSAFE_TAR", f"refusing non-regular tar entry {member.name!r}", EX_SECURITY)
-            pat = _matches_secret_pattern(name, allow_safe_template=True)
-            if pat:
-                raise FleetExecError("SECRET_TAR", f"secret pattern {pat} matched tar entry {name!r}", EX_SECURITY)
-            # Refuse any intermediate symlink parent component (prevents symlink-into-.git/hooks planting!).
-            cur = root
-            for comp in rel_parts[:-1]:
-                cur = cur / comp
-                if cur.is_symlink():
-                    raise FleetExecError("UNSAFE_TAR", f"tar parent is symlink: {name!r}", EX_SECURITY)
-            raw_dest = root / name
-            if raw_dest.is_symlink():
-                raise FleetExecError("UNSAFE_TAR", f"tar destination is symlink: {name!r}", EX_SECURITY)
-            dest = raw_dest.resolve()
-            if not _is_within_root(root, dest) or any(p.lower() == ".git" for p in dest.relative_to(root).parts):
-                raise FleetExecError("UNSAFE_TAR", f"tar escape {name!r}", EX_SECURITY)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                continue
-            payload = fobj.read()
-            dest.write_bytes(payload)
-            os.chmod(dest, 0o700 if (member.mode & 0o111) else 0o600)
-            extracted.append(name)
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            for member in tf:
+                name = member.name
+                while name.startswith("./"):
+                    name = name[2:]
+                rel_parts = Path(name).parts
+                if (
+                    not name
+                    or "\x00" in name
+                    or name.startswith("/")
+                    or ".." in rel_parts
+                    or any(p.lower() == ".git" for p in rel_parts)
+                ):
+                    raise FleetExecError("UNSAFE_TAR", f"unsafe tar entry {member.name!r}", EX_SECURITY)
+                if not member.isreg():
+                    raise FleetExecError("UNSAFE_TAR", f"refusing non-regular tar entry {member.name!r}", EX_SECURITY)
+                if member.size < 0 or member.size > max_file_bytes:
+                    raise FleetExecError(
+                        "TAR_TOO_LARGE",
+                        f"tar entry {name!r} exceeds {max_file_bytes} bytes",
+                        EX_SECURITY,
+                    )
+                if total_bytes + member.size > max_total_bytes:
+                    raise FleetExecError(
+                        "TAR_TOO_LARGE",
+                        f"tar payload exceeds {max_total_bytes} bytes",
+                        EX_SECURITY,
+                    )
+                pat = _matches_secret_pattern(name, allow_safe_template=True)
+                if pat:
+                    raise FleetExecError("SECRET_TAR", f"secret pattern {pat} matched tar entry {name!r}", EX_SECURITY)
+                # Refuse any intermediate symlink or non-directory parent component.
+                cur = root
+                for comp in rel_parts[:-1]:
+                    cur = cur / comp
+                    try:
+                        cst = os.lstat(cur)
+                    except FileNotFoundError:
+                        break
+                    except OSError as exc:
+                        raise FleetExecError(
+                            "UNSAFE_TAR",
+                            f"cannot stat tar parent {name!r}: {_sanitize_error_text(exc)}",
+                            EX_SECURITY,
+                        ) from exc
+                    if stat.S_ISLNK(cst.st_mode):
+                        raise FleetExecError("UNSAFE_TAR", f"tar parent is symlink: {name!r}", EX_SECURITY)
+                    if not stat.S_ISDIR(cst.st_mode):
+                        raise FleetExecError("UNSAFE_TAR", f"tar parent is not a directory: {name!r}", EX_SECURITY)
+                raw_dest = root / name
+                try:
+                    rst = os.lstat(raw_dest)
+                except FileNotFoundError:
+                    rst = None
+                except OSError as exc:
+                    raise FleetExecError(
+                        "UNSAFE_TAR",
+                        f"cannot stat tar destination {name!r}: {_sanitize_error_text(exc)}",
+                        EX_SECURITY,
+                    ) from exc
+                if rst is not None:
+                    if stat.S_ISLNK(rst.st_mode):
+                        raise FleetExecError("UNSAFE_TAR", f"tar destination is symlink: {name!r}", EX_SECURITY)
+                    if not stat.S_ISREG(rst.st_mode):
+                        raise FleetExecError("UNSAFE_TAR", f"tar destination is not a regular file: {name!r}", EX_SECURITY)
+                dest = raw_dest.resolve()
+                if not _is_within_root(root, dest) or any(p.lower() == ".git" for p in dest.relative_to(root).parts):
+                    raise FleetExecError("UNSAFE_TAR", f"tar escape {name!r}", EX_SECURITY)
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    parent_fd = os.open(dest.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+                except OSError as exc:
+                    raise FleetExecError(
+                        "UNSAFE_TAR",
+                        f"cannot open tar target directory {name!r}: {_sanitize_error_text(exc)}",
+                        EX_SECURITY,
+                    ) from exc
+                tmp_name: str | None = None
+                mode = 0o700 if (member.mode & 0o111) else 0o600
+                member_bytes = 0
+                try:
+                    tmp_fd, tmp_full = tempfile.mkstemp(prefix=".ade-untracked-", suffix=".tmp", dir=dest.parent)
+                    tmp_name = os.path.basename(tmp_full)
+                    try:
+                        os.fchmod(tmp_fd, mode)
+                        while True:
+                            budget = min(max_file_bytes - member_bytes, max_total_bytes - total_bytes)
+                            chunk = fobj.read(min(65536, budget + 1))
+                            if not chunk:
+                                break
+                            member_bytes += len(chunk)
+                            total_bytes += len(chunk)
+                            if member_bytes > max_file_bytes:
+                                raise FleetExecError(
+                                    "TAR_TOO_LARGE",
+                                    f"tar entry {name!r} exceeds {max_file_bytes} bytes",
+                                    EX_SECURITY,
+                                )
+                            if total_bytes > max_total_bytes:
+                                raise FleetExecError(
+                                    "TAR_TOO_LARGE",
+                                    f"tar payload exceeds {max_total_bytes} bytes",
+                                    EX_SECURITY,
+                                )
+                            view = memoryview(chunk)
+                            written = 0
+                            while written < len(view):
+                                written += os.write(tmp_fd, view[written:])
+                        os.fsync(tmp_fd)
+                    finally:
+                        try:
+                            os.close(tmp_fd)
+                        except OSError:
+                            pass
+                    os.replace(tmp_name, dest.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                    tmp_name = None
+                    try:
+                        os.fsync(parent_fd)
+                    except OSError:
+                        pass
+                except BaseException as exc:
+                    if tmp_name is not None:
+                        try:
+                            os.unlink(tmp_name, dir_fd=parent_fd)
+                        except OSError:
+                            pass
+                    if isinstance(exc, OSError):
+                        raise FleetExecError(
+                            "UNSAFE_TAR",
+                            f"failed extracting tar entry {name!r}: {_sanitize_error_text(exc)}",
+                            EX_SECURITY,
+                        ) from exc
+                    raise
+                finally:
+                    try:
+                        os.close(parent_fd)
+                    except OSError:
+                        pass
+                extracted.append(name)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise FleetExecError("UNSAFE_TAR", f"invalid tar archive: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
     return extracted
 
 
 def shadow_base_dir() -> Path:
-    env_dir = os.environ.get("ADE_FLEET_BUILD_CACHE", "").strip()
+    env_dir = os.environ.get("ADE_FLEET_BUILD_CACHE")
     if env_dir:
-        return Path(env_dir).expanduser().resolve()
-    return (Path.home() / ".cache" / "ade-fleet-builds").resolve()
+        return _expand_user_path(env_dir, label="ADE_FLEET_BUILD_CACHE").resolve()
+    return (_safe_home() / ".cache" / "ade-fleet-builds").resolve()
 
 
 def resolve_shadow_dir(origin_host: str, repo_slug: str, wt_hash: str) -> Path:
@@ -684,6 +1126,72 @@ def _screen_shadow_symlinks(shadow_dir: Path) -> None:
         _validate_shadow_symlink_target(root, rel, raw_target, resolve_disk=True)
 
 
+def _unlink_shadow_manifest_entry(shadow_fd: int, rel: Any) -> None:
+    """Safely unlink a single regular file listed in ade-synced-untracked.json via dir_fd traversal."""
+    if not isinstance(rel, str) or not rel or _has_unsafe_path_chars(rel):
+        return
+    if rel.startswith(("/", "\\")) or rel.endswith(("/", "\\")) or os.path.isabs(rel):
+        return
+    raw_parts = Path(rel).parts
+    if not raw_parts or any(p in ("", ".", "..") or p.lower() == ".git" for p in raw_parts):
+        return
+    if any(p == ".." or p.lower() == ".git" for p in rel.replace("\\", "/").split("/")):
+        return
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    cur_fd = shadow_fd
+    owns_cur_fd = False
+    try:
+        for comp in raw_parts[:-1]:
+            try:
+                cst = os.lstat(comp, dir_fd=cur_fd)
+            except OSError:
+                return
+            if not stat.S_ISDIR(cst.st_mode):
+                return
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                return
+            try:
+                nst = os.fstat(nxt_fd)
+            except OSError:
+                try:
+                    os.close(nxt_fd)
+                except OSError:
+                    pass
+                return
+            if not stat.S_ISDIR(nst.st_mode) or (nst.st_dev, nst.st_ino) != (cst.st_dev, cst.st_ino):
+                try:
+                    os.close(nxt_fd)
+                except OSError:
+                    pass
+                return
+            if owns_cur_fd:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            cur_fd = nxt_fd
+            owns_cur_fd = True
+        leaf = raw_parts[-1]
+        try:
+            lst = os.lstat(leaf, dir_fd=cur_fd)
+        except OSError:
+            return
+        if not stat.S_ISREG(lst.st_mode):
+            return
+        try:
+            os.unlink(leaf, dir_fd=cur_fd)
+        except OSError:
+            return
+    finally:
+        if owns_cur_fd:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
 def sync_shadow_worktree(
     shadow_dir: Path,
     *,
@@ -708,12 +1216,27 @@ def sync_shadow_worktree(
 
     if not (shadow_dir / ".git").exists():
         if origin_url:
-            clone_r = subprocess.run(
-                ["git", "clone", "--no-checkout", "--", origin_url, str(shadow_dir)],
-                capture_output=True, text=True, timeout=180, check=False,
-            )
+            shadow_str = str(shadow_dir)
+            if "\x00" in origin_url or "\x00" in shadow_str:
+                raise FleetExecError("UNSAFE_ORIGIN", "origin_url or shadow path contains NUL byte", EX_SECURITY)
+            clone_timeout = _validate_timeout(180.0, name="timeout")
+            try:
+                clone_r = subprocess.run(
+                    ["git", "clone", "--no-checkout", "--", origin_url, shadow_str],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=clone_timeout,
+                    check=False,
+                )
+            except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+                raise FleetExecError("CLONE_FAILED", f"git clone failed: {_sanitize_error_text(exc)}", 1) from exc
+            if type(clone_r.returncode) is not int:
+                raise FleetExecError("CLONE_FAILED", "git clone returned non-integer exit status", 1)
             if clone_r.returncode != 0:
-                raise FleetExecError("CLONE_FAILED", f"git clone failed: {clone_r.stderr.strip()[:200]}", 1)
+                raise FleetExecError("CLONE_FAILED", f"git clone failed: {_sanitize_error_text(clone_r.stderr)}", 1)
         else:
             shadow_dir.mkdir(parents=True, exist_ok=True)
             _git(shadow_dir, ["init", "-q"])
@@ -726,13 +1249,50 @@ def sync_shadow_worktree(
     if not have_head and bundle_bytes:
         bundle_file = shadow_dir / ".git" / "ade-incoming.bundle"
         try:
-            bundle_file.write_bytes(bundle_bytes)
+            git_dir_fd = os.open(bundle_file.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except OSError as exc:
+            raise FleetExecError(
+                "UNSAFE_BUNDLE",
+                f"cannot open .git directory for bundle: {_sanitize_error_text(exc)}",
+                EX_SECURITY,
+            ) from exc
+        wrote_bundle = False
+        try:
+            try:
+                bst = os.lstat(bundle_file.name, dir_fd=git_dir_fd)
+            except FileNotFoundError:
+                bst = None
+            except OSError as exc:
+                raise FleetExecError(
+                    "UNSAFE_BUNDLE",
+                    f"cannot stat incoming bundle path: {_sanitize_error_text(exc)}",
+                    EX_SECURITY,
+                ) from exc
+            if bst is not None and not stat.S_ISREG(bst.st_mode):
+                raise FleetExecError(
+                    "UNSAFE_BUNDLE",
+                    "refusing non-regular incoming bundle target",
+                    EX_SECURITY,
+                )
+            _atomic_write_bytes_dirfd(bundle_file, bundle_bytes, mode=0o600, error_code="UNSAFE_BUNDLE")
+            wrote_bundle = True
             unb = _git(shadow_dir, ["fetch", "--quiet", str(bundle_file), "HEAD"], check=False, timeout=60)
             if unb.returncode != 0:
-                raise FleetExecError("BUNDLE_FAILED", f"git bundle fetch failed: {unb.stderr.strip()[:200]}", 1)
+                raise FleetExecError(
+                    "BUNDLE_FAILED",
+                    f"git bundle fetch failed: {_sanitize_error_text(unb.stderr)}",
+                    1,
+                )
         finally:
+            if wrote_bundle:
+                try:
+                    bst_rm = os.lstat(bundle_file.name, dir_fd=git_dir_fd)
+                    if stat.S_ISREG(bst_rm.st_mode):
+                        os.unlink(bundle_file.name, dir_fd=git_dir_fd)
+                except OSError:
+                    pass
             try:
-                bundle_file.unlink()
+                os.close(git_dir_fd)
             except OSError:
                 pass
         have_head = _git(shadow_dir, ["cat-file", "-e", f"{head_sha}^{{commit}}"], check=False).returncode == 0
@@ -741,17 +1301,41 @@ def sync_shadow_worktree(
 
     # Remove previously synced untracked files before checkout/clean while preserving per-shadow envs!
     manifest_file = shadow_dir / ".git" / "ade-synced-untracked.json"
-    if manifest_file.exists():
+    try:
+        mst = os.lstat(manifest_file)
+    except FileNotFoundError:
+        mst = None
+    except OSError as exc:
+        raise FleetExecError("UNSAFE_MANIFEST", f"cannot stat sync manifest: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+    if mst is not None:
+        raw_manifest = _read_regular_file_bytes(
+            manifest_file,
+            max_bytes=MAX_MANIFEST_BYTES,
+            error_code="UNSAFE_MANIFEST",
+            too_large_code="MANIFEST_TOO_LARGE",
+        )
         try:
-            prev_files = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if isinstance(prev_files, list):
+            prev_files = _loads_strict_json(raw_manifest, max_bytes=MAX_MANIFEST_BYTES)
+        except ValueError:
+            prev_files = None
+        if isinstance(prev_files, list):
+            shadow_root = shadow_dir.resolve()
+            try:
+                shadow_fd = os.open(shadow_root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            except OSError as exc:
+                raise FleetExecError(
+                    "UNSAFE_MANIFEST",
+                    f"cannot open shadow root for manifest cleanup: {_sanitize_error_text(exc)}",
+                    EX_SECURITY,
+                ) from exc
+            try:
                 for rel in prev_files:
-                    if isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts:
-                        p = (shadow_dir / rel).resolve()
-                        if _is_within_root(shadow_dir.resolve(), p) and p.is_file():
-                            p.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
+                    _unlink_shadow_manifest_entry(shadow_fd, rel)
+            finally:
+                try:
+                    os.close(shadow_fd)
+                except OSError:
+                    pass
 
     _git(shadow_dir, ["reset", "--hard", "--quiet", head_sha])
     clean_args = ["clean", "-fd", "-q"]
@@ -764,12 +1348,20 @@ def sync_shadow_worktree(
         _screen_patch_paths(shadow_dir, staged_patch, label="staged")
         ap1 = _git(shadow_dir, ["apply", "--index", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=staged_patch)
         if ap1.returncode != 0:
-            raise FleetExecError("APPLY_STAGED_FAILED", f"staged git apply failed: {ap1.stderr.decode(errors='replace')[:200]}", 1)
+            raise FleetExecError(
+                "APPLY_STAGED_FAILED",
+                f"staged git apply failed: {_sanitize_error_text(ap1.stderr.decode('utf-8', errors='replace'))}",
+                1,
+            )
     if unstaged_patch:
         _screen_patch_paths(shadow_dir, unstaged_patch, label="unstaged")
         ap2 = _git(shadow_dir, ["apply", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=unstaged_patch)
         if ap2.returncode != 0:
-            raise FleetExecError("APPLY_UNSTAGED_FAILED", f"unstaged git apply failed: {ap2.stderr.decode(errors='replace')[:200]}", 1)
+            raise FleetExecError(
+                "APPLY_UNSTAGED_FAILED",
+                f"unstaged git apply failed: {_sanitize_error_text(ap2.stderr.decode('utf-8', errors='replace'))}",
+                1,
+            )
 
     # Post-apply target-side symlink-escape screening (closes HIGH-1: crafted bundle/patch cannot plant escaping symlinks).
     try:
@@ -786,7 +1378,8 @@ def sync_shadow_worktree(
     extracted: list[str] = []
     if untracked_tar:
         extracted = extract_safe_untracked_tar(shadow_dir, untracked_tar)
-    manifest_file.write_text(json.dumps(extracted), encoding="utf-8")
+    manifest_bytes = json.dumps(extracted, allow_nan=False).encode("utf-8")
+    _atomic_write_bytes_dirfd(manifest_file, manifest_bytes, mode=0o600, error_code="UNSAFE_MANIFEST")
 
 
 def build_exec_env(
@@ -796,7 +1389,8 @@ def build_exec_env(
     exec_path: str | None = None,
 ) -> dict[str, str]:
     """Construct clean target execution environment with deterministic PATH, global caches, and BG_FLEET_OFFLOAD=0."""
-    home = str(Path.home())
+    home_path = _safe_home()
+    home = str(home_path)
     env: dict[str, str] = {
         "HOME": home,
         "USER": os.environ.get("USER") or "",
@@ -805,8 +1399,8 @@ def build_exec_env(
         "TERM": "dumb",
         "BG_FLEET_OFFLOAD": "0",
         "ADE_FLEET_NO_RECURSION": "1",
-        "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(Path.home() / ".cache" / "uv"),
-        "CARGO_HOME": os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo"),
+        "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(home_path / ".cache" / "uv"),
+        "CARGO_HOME": os.environ.get("CARGO_HOME") or str(home_path / ".cargo"),
     }
     if exec_path:
         path_val = exec_path
@@ -837,17 +1431,32 @@ def _resolve_host_exec_path() -> str | None:
     env_p = os.environ.get("ADE_FLEET_EXEC_PATH", "").strip()
     if env_p:
         return env_p
-    overlay_env = os.environ.get("ADE_FLEET_OVERLAY", "").strip()
-    overlay = Path(overlay_env).expanduser() if overlay_env else (Path.home() / ".config" / "djbclark-ade" / "fleet.toml")
-    if tomllib is None or not overlay.is_file():
+    overlay_raw = os.environ.get("ADE_FLEET_OVERLAY")
+    if overlay_raw:
+        overlay = _expand_user_path(overlay_raw, label="ADE_FLEET_OVERLAY")
+    else:
+        overlay = _safe_home() / ".config" / "djbclark-ade" / "fleet.toml"
+    if tomllib is None:
         return None
     try:
-        data = tomllib.loads(overlay.read_text(encoding="utf-8"))
+        os.lstat(overlay)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise FleetExecError("UNSAFE_OVERLAY", f"cannot stat overlay file: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
+    raw_overlay = _read_regular_file_bytes(
+        overlay,
+        max_bytes=MAX_OVERLAY_BYTES,
+        error_code="UNSAFE_OVERLAY",
+        too_large_code="OVERLAY_TOO_LARGE",
+    )
+    try:
+        data = tomllib.loads(raw_overlay.decode("utf-8", errors="strict"))
         host_name = os.environ.get("LW_HOST_NAME", "").strip() or platform.node().split(".")[0]
         for row in (data.get("fleet") or {}).get("host") or []:
             if isinstance(row, dict) and row.get("name") == host_name and isinstance(row.get("exec_path"), str):
                 return row["exec_path"]
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return None
 
@@ -882,24 +1491,33 @@ def run_leased_command(
     use_caffeinate: bool = False,
 ) -> int:
     """Run argv in its own process group; kill PGID on heartbeat EOF or lease_timeout_s expiry."""
-    if not argv or not all(isinstance(x, str) and x for x in argv):
-        raise FleetExecError("INVALID_ARGV", "argv must be a non-empty list of strings", 2)
+    if not argv or not all(isinstance(x, str) and x and "\x00" not in x for x in argv):
+        raise FleetExecError("INVALID_ARGV", "argv must be a non-empty list of strings without NUL bytes", 2)
+    cwd_str = str(cwd)
+    if not cwd_str or "\x00" in cwd_str:
+        raise FleetExecError("BAD_CWD", "cwd must be non-empty without NUL bytes", 2)
+    lease_s = _validate_timeout(lease_timeout_s, name="lease_timeout_s", error_code="INVALID_LEASE_TIMEOUT")
+    if bgrun_bin is not None and (not isinstance(bgrun_bin, str) or "\x00" in bgrun_bin):
+        raise FleetExecError("INVALID_ARGV", "bgrun_bin must be a string without NUL bytes", 2)
 
     cmd = list(argv)
     if use_bgrun:
-        bg = bgrun_bin or str(Path.home() / ".local" / "bin" / "bgrun")
+        bg = bgrun_bin or str(_safe_home() / ".local" / "bin" / "bgrun")
         if os.path.isfile(bg) and os.access(bg, os.X_OK):
             cmd = [bg, *cmd]
     if use_caffeinate and platform.system().lower() == "darwin" and shutil.which("caffeinate"):
         cmd = ["caffeinate", "-i", "--", *cmd]
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd_str,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
+        raise FleetExecError("EXEC_FAILED", f"failed to launch command: {_sanitize_error_text(exc)}", 1) from exc
     pgid = proc.pid
     stop_evt = threading.Event()
     last_ping = [time.monotonic()]
@@ -925,16 +1543,24 @@ def run_leased_command(
         while True:
             rc = proc.poll()
             if rc is not None:
+                if type(rc) is not int:
+                    raise FleetExecError("EXEC_FAILED", "command returned non-integer exit status", 1)
                 return rc
             if eof_seen[0]:
                 killed_reason.append("stdin_eof")
                 _kill_pgid(pgid)
-                proc.wait(timeout=KILL_GRACE_S + 2)
+                try:
+                    proc.wait(timeout=KILL_GRACE_S + 2)
+                except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+                    pass
                 return 143
-            if (time.monotonic() - last_ping[0]) > lease_timeout_s:
+            if (time.monotonic() - last_ping[0]) > lease_s:
                 killed_reason.append("lease_timeout")
                 _kill_pgid(pgid)
-                proc.wait(timeout=KILL_GRACE_S + 2)
+                try:
+                    proc.wait(timeout=KILL_GRACE_S + 2)
+                except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+                    pass
                 return 124
             time.sleep(0.1)
     finally:
@@ -950,14 +1576,21 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
     holds the non-blocking exclusive shadow `flock` across object download + sync + execution so this helper
     verifies and reuses that FD instead of re-acquiring the lock and self-conflicting (`shadow_busy`).
     """
-    first_line = stdin.readline()
+    try:
+        first_line = stdin.readline(MAX_REQUEST_JSON_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        print(f"ade-fleet-exec: failed to read request: {_sanitize_error_text(exc)}", file=sys.stderr)
+        return 2
     if not first_line:
         print("ade-fleet-exec: empty request on stdin", file=sys.stderr)
         return 2
+    if len(first_line) > MAX_REQUEST_JSON_BYTES:
+        print("ade-fleet-exec: malformed JSON request: request exceeds size limit", file=sys.stderr)
+        return 2
     try:
-        req = json.loads(first_line)
+        req = _loads_strict_json(first_line, max_bytes=MAX_REQUEST_JSON_BYTES)
     except ValueError as exc:
-        print(f"ade-fleet-exec: malformed JSON request: {exc}", file=sys.stderr)
+        print(f"ade-fleet-exec: malformed JSON request: {_sanitize_error_text(exc)}", file=sys.stderr)
         return 2
     if not isinstance(req, dict):
         print("ade-fleet-exec: request must be a JSON object", file=sys.stderr)
@@ -969,8 +1602,8 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
         wt_hash = str(req["wt_hash"])
         head_sha = str(req["head_sha"])
         argv = req["argv"]
-        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
-            raise FleetExecError("INVALID_ARGV", "argv must be a non-empty string list", 2)
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\x00" not in a for a in argv):
+            raise FleetExecError("INVALID_ARGV", "argv must be a non-empty string list without NUL bytes", 2)
     except KeyError as exc:
         print(f"ade-fleet-exec: missing required field {exc}", file=sys.stderr)
         return 2
@@ -979,11 +1612,16 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
         return exc.exit_code
 
     rel_subdir = str(req.get("rel_subdir") or ".")
-    if os.path.isabs(rel_subdir) or ".." in Path(rel_subdir).parts:
+    if "\x00" in rel_subdir or os.path.isabs(rel_subdir) or ".." in Path(rel_subdir).parts:
         print(f"ade-fleet-exec: unsafe rel_subdir {rel_subdir!r}", file=sys.stderr)
         return EX_SECURITY
 
-    lease_s = float(req.get("lease_timeout_s", DEFAULT_LEASE_TIMEOUT_S))
+    raw_lease = req["lease_timeout_s"] if "lease_timeout_s" in req else DEFAULT_LEASE_TIMEOUT_S
+    try:
+        lease_s = _validate_timeout(raw_lease, name="lease_timeout_s", error_code="INVALID_LEASE_TIMEOUT")
+    except FleetExecError as exc:
+        print(f"ade-fleet-exec: {exc}", file=sys.stderr)
+        return exc.exit_code
     lease_s = max(2.0, min(300.0, lease_s))
 
     try:
@@ -993,32 +1631,76 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
         return exc.exit_code
 
     lock_path = shadow_dir.parent / f"{shadow_dir.name}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fh = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"ade-fleet-exec: UNSAFE_LOCK: cannot create lock directory: {_sanitize_error_text(exc)}", file=sys.stderr)
+        return EX_SECURITY
+
+    lfd: int | None = None
+    locked = False
     if shadow_lock_fd is not None:
-        if shadow_lock_fd < 3:
+        if isinstance(shadow_lock_fd, bool) or not isinstance(shadow_lock_fd, int) or shadow_lock_fd < 3:
             print(f"ade-fleet-exec: unsafe --shadow-lock-fd {shadow_lock_fd}", file=sys.stderr)
             return 2
         try:
             st_fd = os.fstat(shadow_lock_fd)
             st_path = os.lstat(lock_path)
+            if not stat.S_ISREG(st_fd.st_mode) or not stat.S_ISREG(st_path.st_mode):
+                print("ade-fleet-exec: shadow lock must be a regular file", file=sys.stderr)
+                return EX_SECURITY
             if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
                 print("ade-fleet-exec: --shadow-lock-fd does not match shadow lock file", file=sys.stderr)
                 return EX_SECURITY
         except OSError as exc:
-            print(f"ade-fleet-exec: invalid --shadow-lock-fd {shadow_lock_fd}: {exc}", file=sys.stderr)
+            print(f"ade-fleet-exec: invalid --shadow-lock-fd {shadow_lock_fd}: {_sanitize_error_text(exc)}", file=sys.stderr)
             return EX_SECURITY
     else:
-        lock_fh = open(lock_path, "a+")
-    try:
-        if lock_fh is not None:
+        try:
+            dir_fd = os.open(lock_path.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except OSError as exc:
+            print(f"ade-fleet-exec: UNSAFE_LOCK: cannot open lock directory: {_sanitize_error_text(exc)}", file=sys.stderr)
+            return EX_SECURITY
+        try:
+            lfd = os.open(
+                lock_path.name,
+                os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            st_lock = os.fstat(lfd)
+            if not stat.S_ISREG(st_lock.st_mode):
+                raise FleetExecError("UNSAFE_LOCK", "shadow lock must be a regular file", EX_SECURITY)
+            os.fchmod(lfd, 0o600)
+        except (OSError, FleetExecError) as exc:
+            if lfd is not None:
+                try:
+                    os.close(lfd)
+                except OSError:
+                    pass
+                lfd = None
+            msg = str(exc) if isinstance(exc, FleetExecError) else f"cannot open lock file: {_sanitize_error_text(exc)}"
+            print(f"ade-fleet-exec: UNSAFE_LOCK: {msg}", file=sys.stderr)
+            return EX_SECURITY
+        finally:
             try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.close(dir_fd)
+            except OSError:
+                pass
+    try:
+        if lfd is not None:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
             except BlockingIOError:
                 print(f"ade-fleet-exec: shadow_busy ({shadow_dir.name})", file=sys.stderr)
                 return EX_TEMPFAIL
+            except OSError as exc:
+                raise FleetExecError("UNSAFE_LOCK", f"cannot lock shadow file: {_sanitize_error_text(exc)}", EX_SECURITY) from exc
 
         def _read_payload_file(path_str: str, key: str) -> bytes:
+            if "\x00" in path_str:
+                raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} contains NUL byte", EX_SECURITY)
             p = Path(path_str)
             if not p.is_absolute():
                 raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} must be an absolute path", EX_SECURITY)
@@ -1026,26 +1708,12 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
             resolved_parent = p.parent.resolve()
             if not _is_within_root(allowed_parent, resolved_parent):
                 raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} outside shadow cache root refused", EX_SECURITY)
-            try:
-                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            except OSError as exc:
-                raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"cannot open {key}: {exc}", EX_SECURITY) from exc
-            fd_owned = True
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise FleetExecError("UNSAFE_ARTIFACT_FILE", f"{key} must be a regular file", EX_SECURITY)
-                if st.st_size > MAX_SYNC_PAYLOAD_BYTES:
-                    raise FleetExecError("ARTIFACT_TOO_LARGE", f"{key} exceeds {MAX_SYNC_PAYLOAD_BYTES} bytes", EX_SECURITY)
-                fd_owned = False
-                with os.fdopen(fd, "rb") as fh:
-                    return fh.read()
-            finally:
-                if fd_owned:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            return _read_regular_file_bytes(
+                p,
+                max_bytes=MAX_SYNC_PAYLOAD_BYTES,
+                error_code="UNSAFE_ARTIFACT_FILE",
+                too_large_code="ARTIFACT_TOO_LARGE",
+            )
 
         def _dec(b64_key: str, file_key: str) -> bytes | None:
             raw_file = req.get(file_key)
@@ -1088,9 +1756,13 @@ def handle_exec_stream(stdin: io.TextIOBase, *, shadow_lock_fd: int | None = Non
         print(f"ade-fleet-exec: {exc.code}: {exc}", file=sys.stderr)
         return exc.exit_code
     finally:
-        if lock_fh is not None:
+        if locked and lfd is not None:
             try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(lfd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            lock_fh.close()
+        if lfd is not None:
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
