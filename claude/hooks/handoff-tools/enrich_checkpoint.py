@@ -7,7 +7,10 @@ Usage: enrich_checkpoint.py <sidecar.md> <transcript.jsonl>
 Writes <sidecar-stem>-enriched.md next to the sidecar.
 """
 import json
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import anyio
@@ -15,6 +18,7 @@ from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions,
                               PermissionResultDeny, TextBlock, query)
 
 MAX_CHARS = 150_000  # transcript tail cap fed to the model
+MAX_READ_BYTES = 8 * 1024 * 1024  # bound transcript file read before parsing
 
 PROMPT = """An AI coding session is being context-compacted. Below is \
 the tail of its transcript. Extract, as terse markdown bullets under \
@@ -36,20 +40,47 @@ Transcript tail:
 def transcript_text(path):
     pieces = []
     try:
-        for line in Path(path).read_text(errors="replace").splitlines():
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return ""
+            if st.st_size > MAX_READ_BYTES:
+                os.lseek(fd, max(0, st.st_size - MAX_READ_BYTES), os.SEEK_SET)
+            chunks = []
+            remaining = MAX_READ_BYTES
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            os.close(fd)
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        for line in raw.splitlines():
             try:
                 obj = json.loads(line)
             except Exception:  # noqa: BLE001 - skip any unparsable transcript line (a deeply nested one raises RecursionError, not ValueError)
                 continue
-            msg = obj.get("message") or {}
-            role = msg.get("role") or obj.get("type") or "?"
+            if not isinstance(obj, dict):
+                continue
+            raw_msg = obj.get("message")
+            msg = raw_msg if isinstance(raw_msg, dict) else {}
+            role = msg.get("role")
+            if not isinstance(role, str) or not role.strip():
+                role = obj.get("type")
+            if not isinstance(role, str) or not role.strip():
+                role = "?"
             content = msg.get("content")
             if isinstance(content, str):
                 pieces.append(f"[{role}] {content}")
             elif isinstance(content, list):
                 for b in content:
                     if isinstance(b, dict) and b.get("type") == "text":
-                        pieces.append(f"[{role}] {b.get('text', '')}")
+                        btext = b.get("text")
+                        if isinstance(btext, str):
+                            pieces.append(f"[{role}] {btext}")
     except Exception:  # noqa: BLE001 - best-effort enrichment: any failure returns an empty summary and the handoff proceeds without it
         return ""
     return "\n".join(pieces)[-MAX_CHARS:]
@@ -94,11 +125,35 @@ async def amain(sidecar, transcript):
     if not out:
         return
     enriched = sidecar.with_name(sidecar.stem + "-enriched.md")
-    tmp = enriched.with_suffix(".tmp")
-    tmp.write_text(
+    payload = (
         "# Enriched checkpoint (haiku, best-effort)\n\n"
-        + "\n".join(out) + "\n")
-    tmp.replace(enriched)
+        + "\n".join(out) + "\n"
+    )
+    enriched.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"{enriched.name}.", suffix=".tmp", dir=enriched.parent
+    )
+    tmp = Path(tmp_name)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            f = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
+            f.write(payload)
+            f.flush()
+        os.replace(tmp, enriched)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main():
