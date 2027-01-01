@@ -1098,3 +1098,331 @@ def test_cwd_is_ignored_when_claude_project_dir_is_set(tmp_path):
     assert "## Delivery contract (read-only" in out["updatedInput"]["prompt"]          # the clone's writer Explore is not used
     out = run({"subagent_type": "dup", "prompt": "q"}, env=env, cwd=clone)
     assert "## Delivery contract (test)" in out["updatedInput"]["prompt"]           # the project's writer, not the clone's reader
+
+
+# ---- fail-closed footer reads, relaunch.log O_NOFOLLOW/0600, input & path guards ----
+
+def _run_raw(raw_input, env=None, timeout=10):
+    return subprocess.run(
+        [sys.executable, str(HOOK)],
+        input=raw_input,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def _run_patched(payload, env, setup_code, timeout=10):
+    """Run HOOK in a subprocess with Python-level patches (e.g. NUL env values or failing Path.home)."""
+    wrapper = (
+        "import io, runpy, sys\n"
+        "from pathlib import Path\n"
+        "from unittest import mock\n"
+        f"{setup_code}\n"
+        "sys.stdin = io.StringIO(sys.stdin.read())\n"
+        "try:\n"
+        f"    runpy.run_path({str(HOOK)!r}, run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    sys.exit(exc.code)\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", wrapper],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def test_invalid_utf8_footer_file_denies_instead_of_failing_open(tmp_path):
+    env = footer_env(tmp_path)
+    bad = tmp_path / "bad-footer.md"
+    bad.write_bytes(b"## Delivery contract\n\xff\xfe\xc3\x28")
+    env["AGENT_FOOTER_FILE"] = str(bad)
+    r = _run_raw(json.dumps({"tool_name": "Agent", "session_id": "s1", "tool_input": {"prompt": "do X"}}), env=env)
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "no delivery footer" in out["permissionDecisionReason"]
+
+
+def test_invalid_utf8_read_only_footer_file_denies_instead_of_failing_open(tmp_path):
+    env = ro_env(tmp_path)
+    bad = tmp_path / "bad-ro-footer.md"
+    bad.write_bytes(b"## Delivery contract (read-only\n\xff\xfe\xc3\x28")
+    env["AGENT_FOOTER_READONLY_FILE"] = str(bad)
+    r = _run_raw(
+        json.dumps({"tool_name": "Agent", "session_id": "s1", "tool_input": {"subagent_type": "Explore", "prompt": "find X"}}),
+        env=env,
+    )
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "read-only delivery footer" in out["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink_to_fifo", "dir", "oversized", "dev_zero"])
+def test_non_regular_or_oversized_footer_file_denies_without_hanging(tmp_path, kind):
+    env = footer_env(tmp_path)
+    target = tmp_path / f"footer-{kind}"
+    if kind == "fifo":
+        os.mkfifo(target)
+    elif kind == "symlink_to_fifo":
+        fifo = tmp_path / "real-fifo"
+        os.mkfifo(fifo)
+        target.symlink_to(fifo)
+    elif kind == "dir":
+        target.mkdir()
+    elif kind == "oversized":
+        target.write_bytes(b"## Delivery contract\n" + b"x" * (256 * 1024 + 1))
+    else:
+        target.symlink_to("/dev/zero")
+    env["AGENT_FOOTER_FILE"] = str(target)
+    r = _run_raw(
+        json.dumps({"tool_name": "Agent", "session_id": "s1", "tool_input": {"prompt": "do X"}}),
+        env=env,
+        timeout=5,
+    )
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink_to_fifo", "dir", "oversized", "dev_zero"])
+def test_non_regular_or_oversized_read_only_footer_file_denies_without_hanging(tmp_path, kind):
+    env = ro_env(tmp_path)
+    target = tmp_path / f"ro-footer-{kind}"
+    if kind == "fifo":
+        os.mkfifo(target)
+    elif kind == "symlink_to_fifo":
+        fifo = tmp_path / "ro-real-fifo"
+        os.mkfifo(fifo)
+        target.symlink_to(fifo)
+    elif kind == "dir":
+        target.mkdir()
+    elif kind == "oversized":
+        target.write_bytes(b"## Delivery contract (read-only\n" + b"x" * (256 * 1024 + 1))
+    else:
+        target.symlink_to("/dev/zero")
+    env["AGENT_FOOTER_READONLY_FILE"] = str(target)
+    r = _run_raw(
+        json.dumps({"tool_name": "Agent", "session_id": "s1", "tool_input": {"subagent_type": "Explore", "prompt": "find X"}}),
+        env=env,
+        timeout=5,
+    )
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "read-only delivery footer" in out["permissionDecisionReason"]
+
+
+def test_symlink_to_regular_footer_files_are_followed(tmp_path):
+    env = ro_env(tmp_path, body="## Delivery contract (read-only test)\nlead: {lead}\nfinal message is the deliverable\n")
+    real_std = Path(env["AGENT_FOOTER_FILE"])
+    link_std = tmp_path / "std-link.md"
+    link_std.symlink_to(real_std)
+    env["AGENT_FOOTER_FILE"] = str(link_std)
+    real_ro = Path(env["AGENT_FOOTER_READONLY_FILE"])
+    link_ro = tmp_path / "ro-link.md"
+    link_ro.symlink_to(real_ro)
+    env["AGENT_FOOTER_READONLY_FILE"] = str(link_ro)
+    assert "updatedInput" in run({"prompt": "do X"}, env=env)
+    assert "updatedInput" in run({"subagent_type": "Explore", "prompt": "find X"}, env=env)
+
+
+def test_nul_or_unresolvable_report_dir_and_footer_file_deny(tmp_path):
+    env = footer_env(tmp_path)
+    payload = {"tool_name": "Agent", "session_id": "s1", "tool_input": {"prompt": "do X"}}
+    nul_report_patch = (
+        "import os\n"
+        "orig = os.environ.get\n"
+        "def fake_get(k, d=None):\n"
+        "    return 'bad\\x00dir' if k == 'AGENT_FOOTER_REPORT_DIR' else orig(k, d)\n"
+        "ctx = mock.patch.object(os.environ, 'get', side_effect=fake_get)\n"
+        "ctx.start()\n"
+    )
+    r = _run_patched(payload, env, nul_report_patch)
+    assert r.returncode == 0
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    nul_footer_patch = (
+        "import os\n"
+        "orig = os.environ.get\n"
+        "def fake_get(k, d=None):\n"
+        "    return 'bad\\x00footer.md' if k == 'AGENT_FOOTER_FILE' else orig(k, d)\n"
+        "ctx = mock.patch.object(os.environ, 'get', side_effect=fake_get)\n"
+        "ctx.start()\n"
+    )
+    r = _run_patched(payload, env, nul_footer_patch)
+    assert r.returncode == 0
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    no_home_report_env = dict(env)
+    no_home_report_env.pop("AGENT_FOOTER_REPORT_DIR", None)
+    no_home_patch = "mock.patch.object(Path, 'home', side_effect=RuntimeError('no home')).start()\n"
+    r = _run_patched(payload, no_home_report_env, no_home_patch)
+    assert r.returncode == 0
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_nul_read_only_footer_and_missing_home_deny(tmp_path):
+    env = ro_env(tmp_path)
+    payload = {"tool_name": "Agent", "session_id": "s1", "tool_input": {"subagent_type": "Explore", "prompt": "find X"}}
+    nul_ro_patch = (
+        "import os\n"
+        "orig = os.environ.get\n"
+        "def fake_get(k, d=None):\n"
+        "    return 'bad\\x00ro.md' if k == 'AGENT_FOOTER_READONLY_FILE' else orig(k, d)\n"
+        "mock.patch.object(os.environ, 'get', side_effect=fake_get).start()\n"
+    )
+    r = _run_patched(payload, env, nul_ro_patch)
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "read-only delivery footer" in out["permissionDecisionReason"]
+
+    no_ro_env = dict(env)
+    no_ro_env.pop("AGENT_FOOTER_READONLY_FILE", None)
+    missing_default_patch = (
+        "orig_is_file = Path.is_file\n"
+        "def fake_is_file(self):\n"
+        "    return False if self.name == 'dispatch-footer-readonly.md' else orig_is_file(self)\n"
+        "mock.patch.object(Path, 'is_file', fake_is_file).start()\n"
+        "mock.patch.object(Path, 'home', side_effect=RuntimeError('no home')).start()\n"
+    )
+    r = _run_patched(payload, no_ro_env, missing_default_patch)
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "read-only delivery footer" in out["permissionDecisionReason"]
+
+
+def test_relaunch_log_mode_0600_and_ensure_ascii(tmp_path):
+    import stat
+
+    stub_report(tmp_path)
+    out = run(
+        {"description": "Lead adversary review PR 684", "prompt": "review it\nRelaunch-reason: caf\u00e9 retry"},
+        env=footer_env(tmp_path),
+    )
+    assert "permissionDecision" not in out and "updatedInput" in out
+    log = tmp_path / "reports" / "s1" / "relaunch.log"
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    raw = log.read_bytes()
+    text = raw.decode("ascii")
+    assert "\\u00e9" in text
+    assert json.loads(text)["why"] == "caf\u00e9 retry"
+
+
+def test_symlinked_relaunch_log_is_not_followed_or_written(tmp_path):
+    stub_report(tmp_path)
+    env = footer_env(tmp_path)
+    log = tmp_path / "reports" / "s1" / "relaunch.log"
+    target = tmp_path / "victim.txt"
+    target.write_text("untouched\n")
+    log.symlink_to(target)
+    out = run(
+        {"description": "Lead adversary review PR 684", "prompt": "review it\nRelaunch-reason: safe retry"},
+        env=env,
+    )
+    assert "permissionDecision" not in out and "updatedInput" in out
+    assert log.is_symlink()
+    assert target.read_text() == "untouched\n"
+
+    log.unlink()
+    dangling = tmp_path / "must-not-exist.txt"
+    log.symlink_to(dangling)
+    out = run(
+        {"description": "Lead adversary review PR 684", "prompt": "review it\nRelaunch-reason: safe retry"},
+        env=env,
+    )
+    assert "permissionDecision" not in out and "updatedInput" in out
+    assert log.is_symlink()
+    assert not dangling.exists()
+
+
+@pytest.mark.parametrize("raw_payload", [
+    "[]",
+    '"hello"',
+    "123",
+    "null",
+    json.dumps({"tool_name": "Agent", "tool_input": []}),
+    json.dumps({"tool_name": "Agent", "tool_input": "not-a-dict"}),
+    json.dumps({"tool_name": "Agent", "tool_input": 42}),
+    json.dumps({"tool_name": "Agent", "tool_input": None}),
+    json.dumps({"tool_name": "Agent"}),
+])
+def test_non_dict_json_or_tool_input_exits_cleanly(tmp_path, raw_payload):
+    r = _run_raw(raw_payload, env=footer_env(tmp_path))
+    assert r.returncode == 0
+    assert r.stdout == ""
+    assert r.stderr == ""
+
+
+@pytest.mark.parametrize("bad_cwd", [123, ["a"], {"x": 1}, "bad\x00cwd"])
+def test_non_str_or_nul_cwd_is_handled_cleanly(tmp_path, bad_cwd):
+    payload = {
+        "tool_name": "Agent",
+        "session_id": "s1",
+        "cwd": bad_cwd,
+        "tool_input": {"description": "Task", "prompt": "do work"},
+    }
+    r = _run_raw(json.dumps(payload), env=footer_env(tmp_path))
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert "updatedInput" in out and "## Delivery contract (test)" in out["updatedInput"]["prompt"]
+
+
+def test_nul_claude_project_dir_and_missing_home_in_agent_dirs_are_handled_cleanly(tmp_path):
+    env = footer_env(tmp_path)
+    proj = tmp_path / "proj"
+    (proj / ".claude" / "agents").mkdir(parents=True)
+    (proj / ".claude" / "agents" / "local.md").write_text("---\nname: local\ntools: Read\n---\n")
+    payload = {
+        "tool_name": "Agent",
+        "session_id": "s1",
+        "cwd": str(proj),
+        "tool_input": {"subagent_type": "local", "prompt": "do work"},
+    }
+    patch_code = (
+        "import os\n"
+        "orig = os.environ.get\n"
+        "def fake_get(k, d=None):\n"
+        "    return 'bad\\x00proj' if k == 'CLAUDE_PROJECT_DIR' else orig(k, d)\n"
+        "mock.patch.object(os.environ, 'get', side_effect=fake_get).start()\n"
+        "mock.patch.object(Path, 'home', side_effect=RuntimeError('no home')).start()\n"
+    )
+    r = _run_patched(payload, env, patch_code)
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert "## Delivery contract (test)" in out["updatedInput"]["prompt"]
+
+
+def test_enametoolong_named_report_path_derives_safe_report_path(tmp_path):
+    env = footer_env(tmp_path)
+    too_long = "/" + ("a" * 300) + "-report.md"
+    r = _run_raw(
+        json.dumps({
+            "tool_name": "Agent",
+            "session_id": "s1",
+            "tool_input": {"description": "Long Path", "prompt": f"Report path: {too_long}\ndo work"},
+        }),
+        env=env,
+    )
+    assert r.returncode == 0
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    expected = str(tmp_path / "reports" / "s1" / "long-path-report.md")
+    assert f"report: {expected}" in out["updatedInput"]["prompt"]
+    assert too_long not in out["updatedInput"]["prompt"].split("Delivery contract", 1)[1]
+
+
+def test_stdout_ensure_ascii_and_broken_pipe_handled_cleanly(tmp_path):
+    env = footer_env(tmp_path)
+    payload = {"tool_name": "Agent", "session_id": "s1", "tool_input": {"prompt": "caf\u00e9"}}
+    r = _run_raw(json.dumps(payload), env=env)
+    assert r.returncode == 0
+    r.stdout.encode("ascii")
+    assert json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["prompt"].startswith("caf\u00e9")
+
+    pipe_patch = "mock.patch.object(sys.stdout, 'write', side_effect=BrokenPipeError()).start()\n"
+    r = _run_patched(payload, env, pipe_patch)
+    assert r.returncode == 0
+    assert r.stderr == ""
+
