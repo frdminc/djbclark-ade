@@ -149,9 +149,12 @@ def test_write_is_via_replace_not_in_place(tmp_path, monkeypatch):
     lp.write_text("{}")
     seen = []
     real = os.replace
-    monkeypatch.setattr(os, "replace", lambda a, b: (seen.append((a, b)), real(a, b))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b, **kw: (seen.append((a, b, kw)), real(a, b, **kw))[1])
     sa.write_atomic(lp, {"a": 1})
-    assert len(seen) == 1 and Path(seen[0][0]).parent == tmp_path and json.loads(lp.read_text()) == {"a": 1}
+    assert len(seen) == 1
+    src, dst, kw = seen[0]
+    assert src != dst and dst == lp.name and kw.get("src_dir_fd") is not None and kw.get("src_dir_fd") == kw.get("dst_dir_fd")
+    assert json.loads(lp.read_text()) == {"a": 1}
 
 
 def test_only_the_add_list_is_added_env_and_plugins_are_listed():
@@ -478,3 +481,432 @@ def test_top_level_auto_becomes_the_ade_window_and_a_number_stays():
     assert m["autoCompactWindow"] == 500000 and rw == [] and "/autoCompactWindow (value differs)" in skipped
     m, _, _ = _merge({"autoCompactWindow": "auto"}, {"modelSettings": {}}, HOME, ROOTS, rewritten=[])
     assert m["autoCompactWindow"] == "auto"  # the template has no window: nothing to replace it with
+
+
+def test_dotfiles_symlink_live_is_supported_for_read_backup_and_atomic_write(tmp_path):
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    target = dotfiles / "settings.json"
+    target.write_text(json.dumps({"model": "opus"}) + "\n")
+    target.chmod(0o640)
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    link = claude_dir / "settings.json"
+    os.symlink(target, link)
+    tp = tmp_path / "t.tmpl"
+    tp.write_text(json.dumps({"sandbox": {"enabled": True}}))
+
+    r = subprocess.run(
+        [sys.executable, str(BIN / "ade-settings-apply"), "--home", str(tmp_path), "--live", str(link), "--template", str(tp), "--apply"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert link.is_symlink() and os.path.realpath(link) == str(target)
+    assert json.loads(target.read_text()) == {"model": "opus", "sandbox": {"enabled": True}}
+    assert stat.S_IMODE(os.lstat(target).st_mode) == 0o640
+    baks = list(claude_dir.glob("settings.json.bak-*"))
+    assert len(baks) == 1 and json.loads(baks[0].read_text()) == {"model": "opus"}
+    assert stat.S_IMODE(os.lstat(baks[0]).st_mode) == 0o640
+
+
+def test_non_regular_targets_and_symlinked_backup_parent_are_rejected(tmp_path):
+    import pytest
+
+    subdir = tmp_path / "dir"
+    subdir.mkdir()
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    dangling = tmp_path / "dangling"
+    os.symlink(tmp_path / "missing", dangling)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+    dir_link = tmp_path / "dir_link"
+    os.symlink(subdir, dir_link)
+    fifo_link = tmp_path / "fifo_link"
+    os.symlink(fifo, fifo_link)
+
+    for bad in (subdir, fifo, dangling, loop_a, dir_link, fifo_link):
+        with pytest.raises(OSError):
+            sa._read_regular_bytes(bad)
+        with pytest.raises(OSError):
+            sa.write_backup(bad, b"{}", tmp_path / "out.bak")
+        with pytest.raises(OSError):
+            sa.write_atomic(bad, {"a": 1})
+
+    real_live = tmp_path / "real.json"
+    real_live.write_text("{}")
+    bk_dir_link = tmp_path / "bk_dir_link"
+    os.symlink(subdir, bk_dir_link)
+    with pytest.raises(OSError):
+        sa.write_backup(real_live, b"{}", bk_dir_link / "real.json.bak")
+
+
+def test_safe_home_and_explicit_home_with_unset_env(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.delenv("HOME", raising=False)
+    with pytest.raises(ValueError):
+        sa._safe_home()
+
+    for bad_home in ("", "   ", "relative/home", " /abs", "/abs ", "/a\x00b", "/a\nb", "/a\u202eb", "/a\ud800b", "/a\u2028b", "/a\u2029b"):
+        monkeypatch.setattr(os, "environ", {"HOME": bad_home})
+        with pytest.raises(ValueError):
+            sa._safe_home()
+
+    monkeypatch.setattr(os, "environ", {"HOME": str(tmp_path)})
+    assert sa._safe_home() == str(tmp_path)
+
+    lp = tmp_path / "s.json"
+    lp.write_text("{}")
+    tp = tmp_path / "t.tmpl"
+    tp.write_text("{}")
+    env = {k: v for k, v in os.environ.items() if k != "HOME"}
+    r_ok = subprocess.run(
+        [sys.executable, str(BIN / "ade-settings-apply"), "--home", str(tmp_path), "--live", str(lp), "--template", str(tp)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    r_missing = subprocess.run(
+        [sys.executable, str(BIN / "ade-settings-apply"), "--live", str(lp), "--template", str(tp)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_missing.returncode == 2
+
+
+def test_cli_rejects_bad_paths_and_env_names(tmp_path, capsys):
+    lp = tmp_path / "s.json"
+    lp.write_text("{}")
+    tp = tmp_path / "t.tmpl"
+    tp.write_text("{}")
+    bad_vals = ["", " leading", "trailing ", "a\x00b", "a\x1b[31mb", "a\u202eb", "a\ud800b", "a\u2028b", "a\u2029b"]
+    for bad in bad_vals:
+        assert sa.main(["--home", bad, "--live", str(lp), "--template", str(tp)]) == 2
+        assert sa.main(["--home", str(tmp_path), "--live", bad, "--template", str(tp)]) == 2
+        assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", bad]) == 2
+        assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--allow-env-add", bad]) == 2
+        assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--allow-env-remove", bad]) == 2
+    captured = capsys.readouterr()
+    assert "\x1b[" not in captured.err and "\u202e" not in captured.err
+
+
+def test_bounded_read_and_strict_json_guards(tmp_path):
+    import pytest
+
+    big = tmp_path / "big.json"
+    big.write_bytes(b"a" * (sa._MAX_FILE_BYTES + 1))
+    with pytest.raises(ValueError):
+        sa._read_regular_bytes(big)
+    small = tmp_path / "small.json"
+    small.write_bytes(b"hello")
+    with pytest.raises(ValueError):
+        sa._read_regular_bytes(small, max_bytes=4)
+    with pytest.raises(ValueError):
+        sa._read_regular_bytes(small, max_bytes=True)
+
+    for bad_json in (
+        b"NaN",
+        b"Infinity",
+        b"-Infinity",
+        b'{"n": 1e999}',
+        b'{"n": -1e999}',
+        b'{"a": 1, "a": 2}',
+        b'"\\ud800"',
+        b'{"\\ud800": 1}',
+        b'{"a": "x\\ud83d"}',
+        b'{"a": ["\\udfff"]}',
+        b"[" * 65 + b"]" * 65,
+        b"[" * 1200 + b"]" * 1200,
+    ):
+        with pytest.raises(ValueError):
+            sa._loads_strict_json(bad_json)
+
+    assert sa._loads_strict_json('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
+    assert sa._loads_strict_json(b"[" * 64 + b"]" * 64) is not None
+    with pytest.raises(ValueError):
+        sa._loads_strict_json("{}", max_bytes=True)
+    with pytest.raises(ValueError):
+        sa._loads_strict_json("{}", max_depth=False)
+    with pytest.raises(ValueError):
+        sa._loads_strict_json('"\u00e9\u00e9"', max_bytes=4)
+
+    lp = tmp_path / "s.json"
+    tp = tmp_path / "t.tmpl"
+    for non_obj in ("[]", '"hi"', "42", "null"):
+        lp.write_text(non_obj)
+        tp.write_text("{}")
+        assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
+        lp.write_text("{}")
+        tp.write_text(non_obj)
+        assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
+
+
+def test_write_backup_and_write_atomic_order_fsync_and_cleanup(tmp_path, monkeypatch):
+    import pytest
+
+    lp = tmp_path / "s.json"
+    lp.write_text("{}")
+    lp.chmod(0o600)
+    bk = tmp_path / "s.json.bak-test"
+
+    events = []
+    real_fchmod = os.fchmod
+    real_write = os.write
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: (events.append(("fchmod", mode)), real_fchmod(fd, mode))[1])
+    monkeypatch.setattr(os, "write", lambda fd, data: (events.append(("write", len(data))), real_write(fd, data))[1])
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append(("fsync",)), real_fsync(fd))[1])
+
+    sa.write_atomic(lp, {"ok": True})
+    names = [e[0] for e in events]
+    assert names.index("fchmod") < names.index("write") < names.index("fsync")
+    assert names.count("fsync") >= 2
+    assert stat.S_IMODE(os.stat(lp).st_mode) == 0o600
+
+    with pytest.raises(ValueError):
+        sa.write_atomic(lp, {"bad": float("nan")})
+    assert len(list(tmp_path.glob("*.tmp"))) == 0
+
+    def boom_write(fd, data):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(os, "write", boom_write)
+    with pytest.raises(RuntimeError):
+        sa.write_backup(lp, b"partial", bk)
+    assert not bk.exists()
+    with pytest.raises(RuntimeError):
+        sa.write_atomic(lp, {"never": True})
+    assert json.loads(lp.read_text()) == {"ok": True}
+    assert len(list(tmp_path.glob("*.tmp"))) == 0
+
+
+def test_cyclic_and_deep_structures_never_recurse_out(tmp_path):
+    import pytest
+
+    cyc: dict = {}
+    cyc["self"] = cyc
+    cyc_list: list = []
+    cyc_list.append(cyc_list)
+
+    with pytest.raises(ValueError):
+        sa.key_paths(cyc)
+    with pytest.raises(ValueError):
+        sa.secret_paths(cyc)
+    with pytest.raises(ValueError):
+        sa.secret_paths(cyc_list)
+    assert sa.refuse_if_dropped(cyc, {}) == ["/self"]
+    with pytest.raises(ValueError):
+        sa.refuse_if_dropped(cyc, cyc)
+    with pytest.raises(ValueError):
+        _merge(cyc, {}, str(tmp_path), [])
+    with pytest.raises(ValueError):
+        _merge({}, cyc, str(tmp_path), [])
+
+    deep: dict = {"leaf": 1}
+    for _ in range(70):
+        deep = {"n": deep}
+    with pytest.raises(ValueError):
+        sa.key_paths(deep)
+    with pytest.raises(ValueError):
+        sa.secret_paths(deep)
+    with pytest.raises(ValueError):
+        sa.refuse_if_dropped(deep, deep)
+    with pytest.raises(ValueError):
+        _merge(deep, deep, str(tmp_path), [])
+
+    shared = {"x": 1}
+    assert sa.key_paths({"a": shared, "b": shared}) == {"/a", "/a/x", "/b", "/b/x"}
+
+
+def test_main_error_sanitization_and_exit_codes(tmp_path, monkeypatch, capsys):
+    lp = tmp_path / "s.json"
+    lp.write_text("{}")
+    tp = tmp_path / "t.tmpl"
+    tp.write_text(json.dumps({"sandbox": {"enabled": True}}))
+
+    dirty_msg = (
+        "\x1b]8;;https://example.com\x07\x1b[31mfail\x1b[0m "
+        "\u202ebidi\u2028line\u2029para\x00 "
+        "https://alice:hunter2@host.example/cb?token=secretval&ok=1"
+    )
+
+    def fail_backup(*args, **kwargs):
+        raise OSError(dirty_msg)
+
+    monkeypatch.setattr(sa, "write_backup", fail_backup)
+    rc = sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--apply"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "hunter2" not in err and "secretval" not in err
+    assert "\x1b" not in err and "\u202e" not in err and "\u2028" not in err and "\u2029" not in err and "\x00" not in err
+    assert "[redacted]" in err and "ok=1" not in err and "host.example/cb" in err
+
+    monkeypatch.setattr(sa, "merge", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 130
+    capsys.readouterr()
+
+    monkeypatch.setattr(sa, "merge", lambda *a, **kw: (_ for _ in ()).throw(RecursionError("deep")))
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
+    capsys.readouterr()
+
+    monkeypatch.setattr(sa, "merge", lambda *a, **kw: (_ for _ in ()).throw(OverflowError("huge")))
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
+    capsys.readouterr()
+
+    monkeypatch.setattr(sa, "merge", lambda *a, **kw: ({"sandbox": {"bad": float("nan")}}, ["/sandbox"], []))
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--json"]) == 2
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
+    assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--render-template"]) == 2
+    capsys.readouterr()
+
+
+def test_apply_with_symlinked_claude_dir_backs_up_beside_real(tmp_path):
+    dotfiles_claude = tmp_path / "dotfiles_claude"
+    dotfiles_claude.mkdir()
+    real_settings = dotfiles_claude / "settings.json"
+    real_settings.write_text(json.dumps({"model": "opus"}) + "\n")
+    real_settings.chmod(0o600)
+    sym_claude = tmp_path / ".claude"
+    os.symlink(dotfiles_claude, sym_claude)
+    link_settings = sym_claude / "settings.json"
+    tp = tmp_path / "t.tmpl"
+    tp.write_text(json.dumps({"sandbox": {"enabled": True}}))
+
+    rc = sa.main(["--apply", "--home", str(tmp_path), "--live", str(link_settings), "--template", str(tp)])
+    assert rc == 0
+    assert sym_claude.is_symlink()
+    assert json.loads(real_settings.read_text()) == {"model": "opus", "sandbox": {"enabled": True}}
+    assert stat.S_IMODE(os.lstat(real_settings).st_mode) == 0o600
+    baks = list(dotfiles_claude.glob("settings.json.bak-*"))
+    assert len(baks) == 1 and json.loads(baks[0].read_text()) == {"model": "opus"}
+    assert stat.S_IMODE(os.lstat(baks[0]).st_mode) == 0o600
+
+
+def test_open_dir_nofollow_darwin_root_symlink_exception(tmp_path, monkeypatch):
+    import pytest
+
+    fake_root = tmp_path / "root"
+    (fake_root / "private" / "var" / "folders" / "ab").mkdir(parents=True)
+    os.symlink("private/var", fake_root / "var")
+    os.symlink(fake_root / "private" / "var" / "folders", fake_root / "private" / "var" / "symleaf")
+
+    real_open = os.open
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+    root_fds: set[int] = set()
+    uid_holder = {"uid": 0}
+    target_holder = {"target": "private/var"}
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None and os.fspath(path) == "/":
+            fd = real_open(fake_root, flags, mode)
+            root_fds.add(fd)
+            return fd
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def fake_lstat(path, *, dir_fd=None):
+        st = real_lstat(path, dir_fd=dir_fd)
+        if dir_fd in root_fds and os.fspath(path) == "var":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid_holder["uid"], st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    def fake_readlink(path, *, dir_fd=None):
+        if dir_fd in root_fds and os.fspath(path) == "var":
+            return target_holder["target"]
+        return real_readlink(path, dir_fd=dir_fd)
+
+    def fake_close(fd):
+        root_fds.discard(fd)
+        real_close(fd)
+
+    real_close = os.close
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    fd = sa._open_dir_nofollow(Path("/var/folders/ab"))
+    try:
+        assert os.stat(fd).st_ino == os.stat(fake_root / "private" / "var" / "folders" / "ab").st_ino
+    finally:
+        os.close(fd)
+
+    # Non-leaf symlink under /var must still fail closed.
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/symleaf"))
+
+    # Non-root-owned /var symlink must fail closed.
+    uid_holder["uid"] = 1000
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+    uid_holder["uid"] = 0
+
+    # Unexpected symlink target must fail closed.
+    target_holder["target"] = "other/var"
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+    target_holder["target"] = "private/var"
+
+    # Non-darwin platforms must reject /var symlink even when root-owned.
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+
+
+def test_sanitize_err_ansi_and_url_scrubbing():
+    assert sa._sanitize_err("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x90qdata\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1bXsos\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x98sos\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1b^pm\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x9epm\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1b_apc\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x9fapc\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1bMb") == "ab"
+    assert sa._sanitize_err("a\x1b]0;foo\nbar\x07c") == "ac"
+    assert sa._sanitize_err("a\x1b]0;foo\nbar\x1b\\c") == "ac"
+
+    assert sa._sanitize_err("https://u:pw@ex.com/p?foo=bar#frag") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:p/w@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/a/b@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/@localhost/p?t=1#f") == "https://[redacted]@localhost/p"
+    assert sa._sanitize_err("https://u/p@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:p@1/2@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("(https://u:pw@ex.com/p?token=abc)") == "(https://[redacted]@ex.com/p)"
+    assert sa._sanitize_err("https://ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
+    assert sa._sanitize_err("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert sa._sanitize_err("https://ex.com/@alice.smith/r?t=1#f") == "https://ex.com/@alice.smith/r"
+    assert sa._sanitize_err("https://u:p/w@ex.com:8080/@alice/r?t=1#f") == "https://[redacted]@ex.com:8080/@alice/r"
+    assert sa._sanitize_err("https://ex.com/p?foo=bar#frag") == "https://ex.com/p"
+    assert sa._sanitize_err("https://ex.com/p#frag") == "https://ex.com/p"
+
+
+def test_safe_home_rejects_parent_traversal(monkeypatch):
+    import pytest
+
+    for bad_home in ("/opt/h/../../etc", "/opt/h/..", "/../h"):
+        monkeypatch.setattr(os, "environ", {"HOME": bad_home})
+        with pytest.raises(ValueError, match="parent-directory traversal"):
+            sa._safe_home()
+
+    monkeypatch.setattr(os, "environ", {"HOME": "/opt/a..b"})
+    assert sa._safe_home() == "/opt/a..b"
+
+
+def test_loads_strict_json_raw_surrogate_and_large_int():
+    import pytest
+
+    with pytest.raises(ValueError) as exc_sur:
+        sa._loads_strict_json("\ud800")
+    assert type(exc_sur.value) is ValueError
+
+    with pytest.raises(ValueError, match="integer exceeds maximum digit limit"):
+        sa._loads_strict_json('{"a": ' + ("9" * 5000) + "}")
