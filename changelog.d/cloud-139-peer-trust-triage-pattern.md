@@ -1,0 +1,3 @@
+### Fixed
+
+- `config/peer-trust.toml` and `claude/hooks/peer_trust_gate.py` replaced bare `triage` in `title_patterns` / `DEFAULT_SENSITIVE_PATTERNS` with alphanumeric-bounded symmetric external-artifact patterns (`(?<![A-Za-z0-9])(?:pr|prs|issue|issues|external|untrusted)[-_:/ ]+triage(?![A-Za-z0-9])` and `(?<![A-Za-z0-9])triage[-_:/ ]+(?:pr|prs|issue|issues|external|untrusted)(?![A-Za-z0-9])`), matching underscore-delimited titles, symmetric `external`/`untrusted` suffixes, and `[-_:/ ]+` separators so ordinary internal worker titles such as `CI failure triage`, `flake triage`, and `bug triage` without `ade.kind=external-review` are no longer falsely flagged as external-security-sensitive while PR, issue, external, and untrusted triage titles remain flagged (#1732).

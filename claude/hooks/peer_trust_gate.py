@@ -87,7 +87,12 @@ SAFE_SERVER = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 # external-security-sensitive senders; config/peer-trust.toml [sensitive] replaces these
 DEFAULT_SENSITIVE_IDS = ()
 DEFAULT_SENSITIVE_PATTERNS = (
-    "injection", "triage", "review-pr", "pr-review", "adversary",
+    "injection",
+    r"(?<![A-Za-z0-9])(?:pr|prs|issue|issues|external|untrusted)[-_:/ ]+triage(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])triage[-_:/ ]+(?:pr|prs|issue|issues|external|untrusted)(?![A-Za-z0-9])",
+    "review-pr",
+    "pr-review",
+    "adversary",
 )
 SENSITIVE_LABEL = ("ade.kind", "external-review")  # a Paseo agent label; preferred over any title
 MAX_RECORD = 2 * 1024 * 1024
