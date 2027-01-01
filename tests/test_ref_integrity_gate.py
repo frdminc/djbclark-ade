@@ -911,6 +911,184 @@ def test_paseo_rejects_ref_bound_to_previous_turn_even_when_absent_from_transcri
     assert e.run(f"{LONG}\n{ref}", env_extra={"REF_TURN_ID": "old-turn"}) is None
 
 
+def _write_plugin_receipt(
+    env, *, host="vps-hub", mode="reconcile", paseo_home=None, status="ok", state="ok",
+    installed=True, enabled=True, in_scope=True, generated_at="2026-12-19T12:00:00+00:00",
+    settings_backups=None,
+):
+    state_dir = Path(env["XDG_STATE_HOME"]) / "djbclark-ade" / "paseo-plugins"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / f"receipt-{host}.{mode}.json"
+    receipt = {
+        "schema": "ade.paseo-plugins.receipt/v1",
+        "mode": mode,
+        "host": host,
+        "paseo_home": str(paseo_home if paseo_home is not None else env["PASEO_HOME"]),
+        "generated_at": generated_at,
+        "plugins": [{
+            "id": "better-paseo",
+            "in_scope": in_scope,
+            "state": state,
+            "actual": {"installed": installed, "enabled": enabled, "status": status},
+        }],
+        "settings_backups": settings_backups or {},
+    }
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(("plugin_status", "allowed"), [
+    ("running", True),
+    ("ok", True),
+    ("failed", False),
+    ("error", False),
+    ("disabled", False),
+    (None, False),
+])
+def test_paseo_footer_respects_config_status_when_present(tmp_path, plugin_status, allowed):
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    cfg_path = e.paseo_home / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["plugins"]["better-paseo"]["status"] = plugin_status
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    out = e.run(LONG)
+    if allowed:
+        assert out is None
+        assert e.decisions()[-1]["outcome"] == "allowed-paseo-footer"
+    else:
+        assert blocked(out)
+        assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
+@pytest.mark.parametrize(("receipt_kwargs", "allowed"), [
+    ({}, True),
+    ({"state": "settings_drift"}, True),
+    ({"status": "error", "state": "errored"}, False),
+    ({"status": "unknown", "state": "errored"}, False),
+    ({"status": "ok", "state": "upstream_binding"}, False),
+    ({"status": "ok", "state": "ok", "installed": False}, False),
+    ({"status": "ok", "state": "ok", "enabled": False}, False),
+    ({"status": "ok", "state": "ok", "in_scope": False}, False),
+    ({"settings_backups": {"better-paseo": "/tmp/backup"}}, False),
+])
+def test_paseo_footer_checks_reconcile_receipt_status(tmp_path, receipt_kwargs, allowed):
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    _write_plugin_receipt(e.env, **receipt_kwargs)
+    out = e.run(LONG)
+    if allowed:
+        assert out is None
+        assert e.decisions()[-1]["outcome"] == "allowed-paseo-footer"
+    else:
+        assert blocked(out)
+        assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
+def test_paseo_footer_ignores_other_home_and_uses_newest_receipt(tmp_path):
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    _write_plugin_receipt(
+        e.env, host="other", paseo_home=tmp_path / "other-paseo",
+        status="error", state="errored", generated_at="2026-12-20T00:00:00+00:00",
+    )
+    assert e.run(LONG) is None
+
+    _write_plugin_receipt(
+        e.env, host="vps-hub", mode="reconcile",
+        status="ok", state="ok", generated_at="2026-12-19T10:00:00+00:00",
+    )
+    assert e.run(LONG) is None
+
+    _write_plugin_receipt(
+        e.env, host="vps-hub", mode="verify",
+        status="error", state="errored", generated_at="2026-12-19T11:00:00+00:00",
+    )
+    assert blocked(e.run(LONG))
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "symlink"])
+def test_paseo_footer_fails_closed_on_corrupt_or_symlinked_local_receipt(tmp_path, kind):
+    import socket
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    local_host = socket.gethostname().split(".", 1)[0].lower()
+    state_dir = Path(e.env["XDG_STATE_HOME"]) / "djbclark-ade" / "paseo-plugins"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    local_receipt = state_dir / f"receipt-{local_host}.reconcile.json"
+    if kind == "corrupt":
+        local_receipt.write_text("{broken", encoding="utf-8")
+    else:
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({
+            "schema": "ade.paseo-plugins.receipt/v1", "mode": "reconcile", "host": local_host,
+            "paseo_home": str(e.paseo_home), "generated_at": "2026-12-19T12:00:00+00:00",
+            "plugins": [{"id": "better-paseo", "in_scope": True, "state": "ok",
+                         "actual": {"installed": True, "enabled": True, "status": "ok"}}],
+        }), encoding="utf-8")
+        local_receipt.symlink_to(real)
+    assert blocked(e.run(LONG))
+    assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
+@pytest.mark.parametrize("kind", ["file", "loop", "unreadable"])
+def test_paseo_footer_fails_closed_on_non_enoent_state_base(tmp_path, kind):
+    e = Env(tmp_path)
+    state_base = tmp_path / "xdg-state"
+    e.env["XDG_STATE_HOME"] = str(state_base)
+    e.enable_paseo_footer()
+    if kind == "file":
+        state_base.write_text("not a dir", encoding="utf-8")
+    elif kind == "loop":
+        state_base.symlink_to(state_base)
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses chmod 000")
+        state_base.mkdir()
+        state_base.chmod(0o000)
+    try:
+        assert blocked(e.run(LONG))
+        assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+    finally:
+        if kind == "unreadable" and state_base.exists():
+            state_base.chmod(0o700)
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "symlink", "oversize", "invalid_schema"])
+def test_paseo_footer_fails_closed_on_bad_custom_host_receipt(tmp_path, kind):
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    # Even if an older valid receipt exists for the same home, a bad --host receipt must fail closed.
+    _write_plugin_receipt(
+        e.env, host="older-ok", mode="verify",
+        status="ok", state="ok", generated_at="2026-12-19T08:00:00+00:00",
+    )
+    state_dir = Path(e.env["XDG_STATE_HOME"]) / "djbclark-ade" / "paseo-plugins"
+    bad_receipt = state_dir / "receipt-vps-hub-alias.reconcile.json"
+    if kind == "corrupt":
+        bad_receipt.write_text("{broken", encoding="utf-8")
+    elif kind == "symlink":
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({
+            "schema": "ade.paseo-plugins.receipt/v1", "mode": "reconcile", "host": "vps-hub-alias",
+            "paseo_home": str(e.paseo_home), "generated_at": "2026-12-19T12:00:00+00:00",
+            "plugins": [{"id": "better-paseo", "in_scope": True, "state": "ok",
+                         "actual": {"installed": True, "enabled": True, "status": "ok"}}],
+        }), encoding="utf-8")
+        bad_receipt.symlink_to(real)
+    elif kind == "oversize":
+        bad_receipt.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+    else:
+        bad_receipt.write_text(json.dumps({"schema": "wrong/v0", "mode": "reconcile"}), encoding="utf-8")
+    assert blocked(e.run(LONG))
+    assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
 def preminted_ref(out):
     context = out["hookSpecificOutput"]["additionalContext"]
     return context.split("Pre-minted Ref for this turn (use verbatim if reply is 200+ chars): ")[1]

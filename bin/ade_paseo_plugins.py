@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -88,6 +92,8 @@ def validate_settings(row: dict) -> None:
         for key, value in values.items():
             if not key or not isinstance(value, SCALAR):
                 raise ValueError(f"{pid}: settings {sid}.{key}: expected a boolean, number or string")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{pid}: settings {sid}.{key}: expected a finite number")
             if isinstance(value, str) and value.startswith("~") and value != "~" and not value.startswith("~/"):
                 raise ValueError(f"{pid}: settings {sid}.{key}: only ~ and ~/ expand")
 
@@ -152,11 +158,12 @@ def valid_remote(source: str, url: str) -> bool:
 
 def read_map(path: Path, *, optional: bool = False) -> dict:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(), parse_constant=_reject_json_constant)
     except FileNotFoundError:
         if optional:
             return {}
         raise
+    _assert_finite_json(data)
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object in {path.name}")
     return data
@@ -530,16 +537,286 @@ def same_value(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
-def read_envelope(path: Path) -> dict:
-    """Read a plugin settings envelope; a missing file is an empty one."""
-    if path.is_symlink():
-        raise ValueError(f"{path.name}: refusing a symlinked settings file")
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _assert_finite_json(value: object) -> None:
+    """Reject non-finite floats (including overflowing exponents like 1e309) without recursion limits."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError(f"non-finite JSON number: {item}")
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _open_dir_nofollow(parent_fd: int, name: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, dir_fd=parent_fd)
     try:
-        envelope = json.loads(path.read_text())
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_or_create_private_dir(
+    parent_fd: int,
+    name: str,
+    label: str,
+    *,
+    tighten: bool = True,
+    symlink_msg: str | None = None,
+    not_dir_msg: str | None = None,
+) -> int:
+    """Open or create one directory component without following symlinks; optionally fchmod 0700."""
+    for _ in range(4):
+        try:
+            fd = _open_dir_nofollow(parent_fd, name)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                continue
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                is_symlink = exc.errno == errno.ELOOP
+                if not is_symlink:
+                    try:
+                        is_symlink = stat.S_ISLNK(os.lstat(name, dir_fd=parent_fd).st_mode)
+                    except OSError:
+                        is_symlink = False
+                if is_symlink:
+                    raise ValueError(symlink_msg or f"refusing symlinked {label}") from exc
+                raise ValueError(not_dir_msg or f"{label} is not a directory") from exc
+            raise
+        if tighten:
+            try:
+                os.fchmod(fd, 0o700)
+            except BaseException:
+                os.close(fd)
+                raise
+        return fd
+    raise ValueError(f"{label} changed concurrently")
+
+
+@contextmanager
+def _open_settings_dirs_fd(home: Path, pid: str, *, create: bool = False):
+    """Yield (plugin_settings_fd, plugin_pid_fd) pinned with O_DIRECTORY | O_NOFOLLOW."""
+    home_fd = -1
+    root_fd = -1
+    target_fd = -1
+    try:
+        home_fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        if create:
+            root_fd = _open_or_create_private_dir(
+                home_fd,
+                "plugin-settings",
+                f"{pid}: plugin-settings",
+                tighten=False,
+                symlink_msg=f"{pid}: plugin-settings is not a directory",
+                not_dir_msg=f"{pid}: plugin-settings is not a directory",
+            )
+            target_fd = _open_or_create_private_dir(
+                root_fd,
+                pid,
+                f"{pid}: plugin settings",
+                tighten=False,
+                symlink_msg=f"{pid}: plugin settings are not a directory",
+                not_dir_msg=f"{pid}: plugin settings are not a directory",
+            )
+        else:
+            try:
+                root_fd = _open_dir_nofollow(home_fd, "plugin-settings")
+            except FileNotFoundError:
+                yield -1, -1
+                return
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"{pid}: plugin-settings is not a directory") from exc
+                raise
+            try:
+                target_fd = _open_dir_nofollow(root_fd, pid)
+            except FileNotFoundError:
+                yield root_fd, -1
+                return
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"{pid}: plugin settings are not a directory") from exc
+                raise
+        yield root_fd, target_fd
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+        if root_fd >= 0:
+            os.close(root_fd)
+        if home_fd >= 0:
+            os.close(home_fd)
+
+
+def _copytree_nofollow(src_fd: int, dst_fd: int) -> None:
+    """Recursively copy entries from src_fd to dst_fd without following symlinks."""
+    for name in sorted(os.listdir(src_fd)):
+        st = os.lstat(name, dir_fd=src_fd)
+        if stat.S_ISLNK(st.st_mode):
+            os.symlink(os.readlink(name, dir_fd=src_fd), name, dir_fd=dst_fd)
+        elif stat.S_ISDIR(st.st_mode):
+            os.mkdir(name, mode=0o700, dir_fd=dst_fd)
+            sub_src = -1
+            sub_dst = -1
+            try:
+                sub_src = _open_dir_nofollow(src_fd, name)
+                sub_dst = _open_dir_nofollow(dst_fd, name)
+                os.fchmod(sub_dst, 0o700)
+                _copytree_nofollow(sub_src, sub_dst)
+            finally:
+                if sub_dst >= 0:
+                    os.close(sub_dst)
+                if sub_src >= 0:
+                    os.close(sub_src)
+        elif stat.S_ISREG(st.st_mode):
+            rfd = -1
+            wfd = -1
+            try:
+                rfd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=src_fd,
+                )
+                file_mode = stat.S_IMODE(st.st_mode)
+                wfd = os.open(
+                    name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    file_mode,
+                    dir_fd=dst_fd,
+                )
+                os.fchmod(wfd, file_mode)
+                with os.fdopen(rfd, "rb") as src_fh:
+                    rfd = -1
+                    with os.fdopen(wfd, "wb") as dst_fh:
+                        wfd = -1
+                        shutil.copyfileobj(src_fh, dst_fh)
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                if rfd >= 0:
+                    os.close(rfd)
+        else:
+            raise ValueError(f"refusing non-regular settings entry: {name}")
+
+
+def _merge_dir_nofollow(stage_fd: int, target_fd: int, pid: str, rel: Path = Path()) -> None:
+    """Merge entries from stage_fd into target_fd without following symlinks."""
+    for name in sorted(os.listdir(stage_fd)):
+        st = os.lstat(name, dir_fd=stage_fd)
+        if stat.S_ISDIR(st.st_mode):
+            child_rel = rel / name
+            sub_stage = -1
+            sub_target = -1
+            try:
+                sub_stage = _open_dir_nofollow(stage_fd, name)
+                sub_target = _open_or_create_private_dir(
+                    target_fd,
+                    name,
+                    f"{pid}: settings subdirectory: {child_rel}",
+                    tighten=False,
+                    symlink_msg=f"{pid}: refusing symlinked settings subdirectory: {child_rel}",
+                    not_dir_msg=f"{pid}: settings subdirectory is not a directory: {child_rel}",
+                )
+                _merge_dir_nofollow(sub_stage, sub_target, pid, child_rel)
+            finally:
+                if sub_target >= 0:
+                    os.close(sub_target)
+                if sub_stage >= 0:
+                    os.close(sub_stage)
+        else:
+            os.replace(name, name, src_dir_fd=stage_fd, dst_dir_fd=target_fd)
+
+
+def _read_regular_bytes_nofollow(dir_fd: int, name: str) -> bytes:
+    fd = -1
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"restored entry is not a regular file: {name}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _verify_restored_nofollow(src_fd: int, target_fd: int, rel: Path = Path()) -> None:
+    """Verify every regular file in src_fd matches target_fd byte-for-byte without following symlinks."""
+    for name in sorted(os.listdir(src_fd)):
+        st = os.lstat(name, dir_fd=src_fd)
+        child_rel = rel / name
+        if stat.S_ISDIR(st.st_mode):
+            sub_src = -1
+            sub_target = -1
+            try:
+                sub_src = _open_dir_nofollow(src_fd, name)
+                sub_target = _open_dir_nofollow(target_fd, name)
+                _verify_restored_nofollow(sub_src, sub_target, child_rel)
+            finally:
+                if sub_target >= 0:
+                    os.close(sub_target)
+                if sub_src >= 0:
+                    os.close(sub_src)
+        elif stat.S_ISREG(st.st_mode):
+            if _read_regular_bytes_nofollow(target_fd, name) != _read_regular_bytes_nofollow(src_fd, name):
+                raise OSError(f"restored file differs: {child_rel}")
+
+
+def check_settings_dirs(home: Path, pid: str) -> tuple[Path, Path]:
+    """Return (plugin-settings, plugin-settings/<pid>), refusing symlinks or non-directories."""
+    with _open_settings_dirs_fd(home, pid, create=False):
+        pass
+    root = home / "plugin-settings"
+    return root, root / pid
+
+
+def read_envelope(path: Path, *, dir_fd: int | None = None) -> dict:
+    """Read a plugin settings envelope; a missing file is an empty one."""
+    target = path.name if dir_fd is not None else path
+    fd = -1
+    try:
+        fd = os.open(
+            target,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+            dir_fd=dir_fd,
+        )
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path.name}: refusing a non-regular settings file")
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                envelope = json.load(handle, parse_constant=_reject_json_constant)
+            _assert_finite_json(envelope)
+        except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"{path.name}: unreadable settings ({type(exc).__name__})") from exc
     except FileNotFoundError:
         return {"version": SETTINGS_VERSION, "values": {}}
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{path.name}: refusing a symlinked settings file") from exc
         raise ValueError(f"{path.name}: unreadable settings ({type(exc).__name__})") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if not isinstance(envelope, dict) or type(envelope.get("version")) is not int:
         raise ValueError(f"{path.name}: unrecognized settings envelope")
     if envelope["version"] != SETTINGS_VERSION:
@@ -551,87 +828,199 @@ def read_envelope(path: Path) -> dict:
 
 def settings_drift(home: Path, plugin: dict) -> list[str]:
     """Names of declared keys whose saved value differs; raises ValueError if unreadable."""
-    drift = []
-    for sid, values in expand_settings(plugin["settings"]).items():
-        current = read_envelope(settings_path(home, plugin["id"], sid))["values"]
-        drift.extend(
-            f"{sid}.{key}" for key, value in values.items()
-            if key not in current or not same_value(current[key], value)
-        )
-    return drift
+    pid = plugin["id"]
+    with _open_settings_dirs_fd(home, pid, create=False) as (_root_fd, target_fd):
+        drift = []
+        for sid, values in expand_settings(plugin["settings"]).items():
+            current = (
+                read_envelope(settings_path(home, pid, sid), dir_fd=target_fd)["values"]
+                if target_fd >= 0
+                else {}
+            )
+            drift.extend(
+                f"{sid}.{key}" for key, value in values.items()
+                if key not in current or not same_value(current[key], value)
+            )
+        return drift
 
 
-def write_json_private(path: Path, data: dict) -> None:
-    ensure_private_parent(path)
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    temp = Path(name)
+def write_json_private(path: Path, data: dict, *, dir_fd: int | None = None) -> None:
+    owns_fd = dir_fd is None
+    if owns_fd:
+        ensure_private_parent(path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    temp_name = None
+    fd = -1
     try:
-        with os.fdopen(descriptor, "w") as handle:
+        for _ in range(8):
+            candidate = f".{path.name}.{secrets.token_hex(6)}"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                temp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or temp_name is None:
+            raise OSError(f"could not allocate temporary file for {path.name}")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
             os.fchmod(handle.fileno(), 0o600)
-            json.dump(data, handle)
+            json.dump(data, handle, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        os.replace(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        temp_name = None
     finally:
-        temp.unlink(missing_ok=True)
+        if fd >= 0:
+            os.close(fd)
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        if owns_fd:
+            os.close(dir_fd)
 
 
 def apply_settings(home: Path, plugin: dict) -> list[str]:
     """Merge only the declared keys into each settings envelope (atomic, 0600)."""
-    pending = []
-    for sid, values in expand_settings(plugin["settings"]).items():
-        path = settings_path(home, plugin["id"], sid)
-        envelope = read_envelope(path)  # validates every file before any write
-        if all(k in envelope["values"] and same_value(envelope["values"][k], v) for k, v in values.items()):
-            continue
-        pending.append((path, {**envelope, "values": {**envelope["values"], **values}}))
-    for path, envelope in pending:
-        write_json_private(path, envelope)
+    pid = plugin["id"]
+    with _open_settings_dirs_fd(home, pid, create=False) as (_root_fd, target_fd):
+        pending = []
+        for sid, values in expand_settings(plugin["settings"]).items():
+            path = settings_path(home, pid, sid)
+            envelope = (
+                read_envelope(path, dir_fd=target_fd)
+                if target_fd >= 0
+                else {"version": SETTINGS_VERSION, "values": {}}
+            )  # validates every file before any write
+            if all(k in envelope["values"] and same_value(envelope["values"][k], v) for k, v in values.items()):
+                continue
+            pending.append((path, {**envelope, "values": {**envelope["values"], **values}}))
+        if not pending:
+            return []
+        if target_fd >= 0:
+            for path, envelope in pending:
+                write_json_private(path, envelope, dir_fd=target_fd)
+            return [path.name for path, _ in pending]
+    with _open_settings_dirs_fd(home, pid, create=True) as (_c_root_fd, c_target_fd):
+        for path, envelope in pending:
+            write_json_private(path, envelope, dir_fd=c_target_fd)
     return [path.name for path, _ in pending]
 
 
 def backup_settings(home: Path, pid: str) -> Path | None:
-    """Copy plugin-settings/<pid> to a private temp dir before `plugin remove` deletes it."""
-    source = home / "plugin-settings" / pid
-    if not (source.exists() or source.is_symlink()):
-        return None
-    if source.is_symlink() or not source.is_dir():
-        raise ValueError(f"{pid}: plugin settings are not a directory")
-    backup = Path(tempfile.mkdtemp(prefix=f"ade-plugin-settings-{pid}-"))
-    try:
-        backup.chmod(0o700)
-        shutil.copytree(source, backup / pid, symlinks=True)
-    except BaseException:
-        shutil.rmtree(backup, ignore_errors=True)
-        raise
-    return backup
+    """Copy plugin-settings/<pid> to a private durable state dir before `plugin remove` deletes it."""
+    with _open_settings_dirs_fd(home, pid, create=False) as (_root_fd, source_fd):
+        if source_fd < 0:
+            return None
+        with _open_settings_backup_root_fd() as (backup_root, backup_root_fd):
+            backup_name = None
+            for _ in range(8):
+                candidate = f"{pid}-{secrets.token_hex(6)}"
+                try:
+                    os.mkdir(candidate, mode=0o700, dir_fd=backup_root_fd)
+                    backup_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if backup_name is None:
+                raise OSError("could not allocate unique settings backup directory")
+            backup = backup_root / backup_name
+            backup_fd = -1
+            dst_pid_fd = -1
+            try:
+                backup_fd = _open_dir_nofollow(backup_root_fd, backup_name)
+                os.fchmod(backup_fd, 0o700)
+                os.mkdir(pid, mode=0o700, dir_fd=backup_fd)
+                dst_pid_fd = _open_dir_nofollow(backup_fd, pid)
+                os.fchmod(dst_pid_fd, 0o700)
+                _copytree_nofollow(source_fd, dst_pid_fd)
+            except BaseException:
+                shutil.rmtree(backup, ignore_errors=True)
+                raise
+            finally:
+                if dst_pid_fd >= 0:
+                    os.close(dst_pid_fd)
+                if backup_fd >= 0:
+                    os.close(backup_fd)
+            return backup
 
 
 def restore_settings(home: Path, pid: str, backup: Path) -> None:
     """Put a backup back atomically (staged beside the target, files renamed into place)."""
     source = backup / pid
-    target = home / "plugin-settings" / pid
-    ensure_private_parent(target)
-    stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{pid}.restore-"))
+    home_fd = -1
+    root_fd = -1
+    target_fd = -1
+    source_fd = -1
+    stage_fd = -1
+    verify_fd = -1
+    stage = None
     try:
-        shutil.copytree(source, stage, symlinks=True, dirs_exist_ok=True)
-        if not (target.exists() or target.is_symlink()):
-            os.replace(stage, target)
+        home_fd = os.open(home, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        root_fd = _open_or_create_private_dir(
+            home_fd,
+            "plugin-settings",
+            f"{pid}: plugin-settings",
+            tighten=False,
+            symlink_msg=f"{pid}: plugin-settings is not a directory",
+            not_dir_msg=f"{pid}: plugin-settings is not a directory",
+        )
+        try:
+            target_fd = _open_dir_nofollow(root_fd, pid)
+        except FileNotFoundError:
+            target_fd = -1
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"{pid}: plugin settings are not a directory") from exc
+            raise
+        source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        stage_name = None
+        for _ in range(8):
+            candidate = f".{pid}.restore-{secrets.token_hex(6)}"
+            try:
+                os.mkdir(candidate, mode=0o700, dir_fd=root_fd)
+                stage_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if stage_name is None:
+            raise OSError(f"could not allocate restore staging directory for {pid}")
+        stage = home / "plugin-settings" / stage_name
+        stage_fd = _open_dir_nofollow(root_fd, stage_name)
+        os.fchmod(stage_fd, 0o700)
+        _copytree_nofollow(source_fd, stage_fd)
+        if target_fd < 0:
+            os.replace(stage_name, pid, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            stage = None
+            verify_fd = _open_dir_nofollow(root_fd, pid)
         else:
-            for item in sorted(stage.rglob("*")):
-                destination = target / item.relative_to(stage)
-                if item.is_dir() and not item.is_symlink():
-                    destination.mkdir(mode=0o700, exist_ok=True)
-                else:
-                    os.replace(item, destination)
-        for item in source.rglob("*"):
-            if item.is_file() and not item.is_symlink():
-                restored = target / item.relative_to(source)
-                if restored.read_bytes() != item.read_bytes():
-                    raise OSError(f"restored file differs: {item.relative_to(source)}")
+            _merge_dir_nofollow(stage_fd, target_fd, pid)
+            verify_fd = target_fd
+            target_fd = -1
+        _verify_restored_nofollow(source_fd, verify_fd)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if verify_fd >= 0:
+            os.close(verify_fd)
+        if stage_fd >= 0:
+            os.close(stage_fd)
+        if source_fd >= 0:
+            os.close(source_fd)
+        if target_fd >= 0:
+            os.close(target_fd)
+        if root_fd >= 0:
+            os.close(root_fd)
+        if home_fd >= 0:
+            os.close(home_fd)
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 def plan(plugin: dict, row: dict, pin_capable: bool) -> tuple[str, list[list[str]]]:
@@ -690,6 +1079,19 @@ def apply_pin_guards(receipt: dict, guards: dict) -> None:
             )
 
 
+def _restore_backup_record(receipt: dict, pid: str, prev_backup: str | None) -> None:
+    backups = receipt.setdefault("settings_backups", {})
+    if prev_backup is None:
+        backups.pop(pid, None)
+    else:
+        backups[pid] = prev_backup
+
+
+def record_backup_receipt(receipt: dict) -> None:
+    """Persist the reconcile receipt before `remove` so the backup path survives a crash."""
+    write_receipt(receipt_path(receipt["host"], "reconcile"), json.dumps(receipt, allow_nan=False) + "\n")
+
+
 def run_commands(
     home: Path, row: dict, action: str, commands: list[list[str]], receipt: dict,
 ) -> str:
@@ -701,6 +1103,7 @@ def run_commands(
     """
     pid = row["id"]
     backup = None
+    prev_backup = None
     restored = False
     step = "plan"
     try:
@@ -710,6 +1113,11 @@ def run_commands(
                 step = "settings backup"
                 # Paseo's remove deletes plugin-settings/<id>; fail closed before it runs.
                 backup = backup_settings(home, pid)
+                if backup is not None:
+                    backups = receipt.setdefault("settings_backups", {})
+                    prev_backup = backups.get(pid)
+                    backups[pid] = str(backup)
+                    record_backup_receipt(receipt)
                 step = "remove"
             cli(home, *command)
             if step == "install" and "--pin" in command[:-2]:
@@ -720,7 +1128,12 @@ def run_commands(
                 restored = True
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         message = f"{step} failed: {exc}"
-        if backup is not None and not restored and step == "settings restore":
+        if backup is not None and step == "settings backup":
+            # Remove never ran, so live settings are untouched; drop the unused backup.
+            shutil.rmtree(backup, ignore_errors=True)
+            _restore_backup_record(receipt, pid, prev_backup)
+            backup = None
+        elif backup is not None and not restored and step == "settings restore":
             message += f"; backup kept at {backup}"
         elif backup is not None and not restored:
             try:
@@ -733,6 +1146,7 @@ def run_commands(
     finally:
         if backup is not None and restored:
             shutil.rmtree(backup, ignore_errors=True)
+            _restore_backup_record(receipt, pid, prev_backup)
     return "plugin settings preserved" if backup is not None else ""
 
 
@@ -745,6 +1159,21 @@ def refresh_inventory(manifest: list[dict], receipt: dict, home: Path, actions: 
             row["action"] = action
             if detail:
                 row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
+            if (
+                action in ("migrated", "installed")
+                and row.get("settings") is not None
+                and row["state"] not in ("ok", "settings_drift")
+            ):
+                retained = (
+                    "restored settings remain on disk"
+                    if "plugin settings preserved" in detail
+                    else "declared settings remain unapplied"
+                )
+                row["detail"] = "; ".join(filter(None, (
+                    row["detail"],
+                    f"WARNING: {row['id']} is {row['state']} (daemon status {row['actual']['status']}) "
+                    f"after {action} with declared settings; {retained}",
+                )))
     receipt["plugins"] = fresh
     apply_pin_guards(receipt, receipt["pin_migrations_unconfirmed"])
 
@@ -879,8 +1308,44 @@ def parse_timestamp(value: object) -> datetime | None:
     return None
 
 
+def state_base() -> Path:
+    raw = os.environ.get("XDG_STATE_HOME", "").strip()
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    return Path.home() / ".local/state"
+
+
+def state_dir() -> Path:
+    return state_base() / "djbclark-ade" / "paseo-plugins"
+
+
+@contextmanager
+def _open_settings_backup_root_fd():
+    """Open or create djbclark-ade/paseo-plugins/settings-backup via dir_fd + O_NOFOLLOW and fchmod 0700."""
+    base = state_base()
+    if not base.exists():
+        ensure_private_parent(base / "placeholder")
+    cur_fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    check = base
+    try:
+        for part in ("djbclark-ade", "paseo-plugins", "settings-backup"):
+            check = check / part
+            next_fd = _open_or_create_private_dir(cur_fd, part, f"backup directory: {check}")
+            old_fd, cur_fd = cur_fd, next_fd
+            os.close(old_fd)
+        yield check, cur_fd
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
+def settings_backup_root() -> Path:
+    with _open_settings_backup_root_fd() as (root, _root_fd):
+        return root
+
+
 def receipt_path(host: str, mode: str) -> Path:
-    return Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.{mode}.json"
+    return state_dir() / f"receipt-{host}.{mode}.json"
 
 
 @contextmanager
@@ -899,6 +1364,7 @@ def prior_reconcile(path: Path, host: str) -> dict:
         or prior.get("mode") != "reconcile"
         or not isinstance(prior.get("mutation_summary", []), list)
         or not isinstance(prior.get("pin_migrations_unconfirmed", {}), dict)
+        or not isinstance(prior.get("settings_backups", {}), dict)
         or not isinstance(prior.get("plugins", []), list)
     ):
         raise ValueError("invalid prior reconcile receipt")
@@ -916,7 +1382,7 @@ def ack_restart(host: str) -> int:
             prior = prior_reconcile(path, host)
             if prior.get("restart_required") is True:
                 clear_restart(prior)
-                write_receipt(path, json.dumps(prior) + "\n")
+                write_receipt(path, json.dumps(prior, allow_nan=False) + "\n")
     except (OSError, ValueError) as exc:
         print(f"Cannot acknowledge Paseo restart: {exc}", file=sys.stderr)
         return 3
@@ -940,6 +1406,7 @@ def run_host(
             receipt["restart_required"] = True
             receipt["restart_required_since"] = prior.get("restart_required_since") or prior.get("generated_at")
             if "mutation_summary" in prior:
+                _assert_finite_json(prior["mutation_summary"])
                 receipt["mutation_summary"] = prior["mutation_summary"]
             else:
                 receipt["mutation_summary"] = [
@@ -952,6 +1419,7 @@ def run_host(
         guards = receipt["pin_migrations_unconfirmed"]
         if same_home:
             guards.update(prior.get("pin_migrations_unconfirmed", {}))
+            receipt["settings_backups"].update(prior.get("settings_backups", {}))
         # Also serialize mutations to one daemon if callers use different host labels.
         lock = (home / ".ade-plugin-reconcile.lock").open("a") if mutate else nullcontext()
         with lock as handle:
@@ -989,14 +1457,14 @@ def emit_receipt(receipt: dict, path: Path | None, attempted: list[dict], error:
     }
     receipt["summary"] = summary
     receipt["ok"] = error is None and not (summary["drift"] or summary["failed"])
-    output = json.dumps(receipt) + "\n"
+    output = json.dumps(receipt, allow_nan=False) + "\n"
     try:
         if path is not None:
             write_receipt(path, output)
     except OSError as exc:
         print(f"Cannot write Paseo plugin receipt: {exc}", file=sys.stderr)
         receipt.update(ok=False, error=str(exc))
-        print(json.dumps(receipt))
+        print(json.dumps(receipt, allow_nan=False))
         return 4 if attempted else 3
     print(output, end="")
     if summary["failed"] or (error is not None and attempted):
@@ -1045,6 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ok": False, "pin_capable": False, "plugins": [], "pin_migrations_unconfirmed": {},
+        "settings_backups": {},
     }
     clear_restart(receipt)
     try:

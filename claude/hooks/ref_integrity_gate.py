@@ -86,6 +86,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 
 sys.dont_write_bytecode = True
 
@@ -850,6 +851,116 @@ def _paseo_home() -> str:
     return os.path.expanduser(raw) if raw else os.path.expanduser("~/.paseo")
 
 
+def _paseo_receipt_allows_turn_ref(home: str) -> bool:
+    """Fail closed if a reconcile/verify receipt for `home` reports better-paseo unhealthy."""
+    raw = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = raw if raw and os.path.isabs(raw) else os.path.expanduser("~/.local/state")
+    base_fd = -1
+    ade_fd = -1
+    plugins_fd = -1
+    try:
+        try:
+            base_fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError as exc:
+            return exc.errno == errno.ENOENT
+        if not stat.S_ISDIR(os.fstat(base_fd).st_mode):
+            return False
+        try:
+            ade_fd = _open_dir_nofollow(base_fd, "djbclark-ade")
+        except OSError as exc:
+            return exc.errno == errno.ENOENT
+        if ade_fd < 0:
+            return False
+        try:
+            plugins_fd = _open_dir_nofollow(ade_fd, "paseo-plugins")
+        except OSError as exc:
+            return exc.errno == errno.ENOENT
+        if plugins_fd < 0:
+            return False
+        want_home = os.path.realpath(home)
+        newest: tuple[tuple[float, int], dict] | None = None
+        for name in sorted(os.listdir(plugins_fd)):
+            if not (name.startswith("receipt-") and (name.endswith(".reconcile.json") or name.endswith(".verify.json"))):
+                continue
+            fd = -1
+            try:
+                fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=plugins_fd,
+                )
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
+                    return False
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw_bytes = fh.read(2 * 1024 * 1024 + 1)
+                if len(raw_bytes) > 2 * 1024 * 1024:
+                    return False
+                receipt = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+                return False
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if (
+                not isinstance(receipt, dict)
+                or receipt.get("schema") != "ade.paseo-plugins.receipt/v1"
+                or receipt.get("mode") not in ("reconcile", "verify")
+            ):
+                return False
+            rec_home = receipt.get("paseo_home")
+            if not isinstance(rec_home, str) or not rec_home:
+                return False
+            if os.path.realpath(rec_home) != want_home:
+                continue
+            stamp = 0.0
+            gen = receipt.get("generated_at")
+            if isinstance(gen, str):
+                try:
+                    dt = datetime.fromisoformat(gen)
+                    if dt.tzinfo is not None:
+                        stamp = dt.timestamp()
+                except ValueError:
+                    pass
+            key = (stamp, info.st_mtime_ns)
+            if newest is None or key >= newest[0]:
+                newest = (key, receipt)
+        if newest is None:
+            return True
+        data = newest[1]
+        backups = data.get("settings_backups")
+        if isinstance(backups, dict) and "better-paseo" in backups:
+            return False
+        plugins = data.get("plugins")
+        if not isinstance(plugins, list):
+            return False
+        row = next((r for r in plugins if isinstance(r, dict) and r.get("id") == "better-paseo"), None)
+        if row is None or row.get("in_scope") is not True:
+            return False
+        actual = row.get("actual")
+        if not isinstance(actual, dict):
+            return False
+        if (
+            actual.get("installed") is not True
+            or actual.get("enabled") is not True
+            or actual.get("status") != "ok"
+        ):
+            return False
+        if row.get("state") not in ("ok", "settings_drift"):
+            return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if plugins_fd >= 0:
+            os.close(plugins_fd)
+        if ade_fd >= 0:
+            os.close(ade_fd)
+        if base_fd >= 0:
+            os.close(base_fd)
+
+
 def paseo_owns_turn_ref() -> bool:
     """Use ADE Yolo's launch hint and Better Paseo's daemon-side toggle."""
     bot = normalize_bot(os.environ.get("ADE_REF_BOT", "").strip())
@@ -865,6 +976,8 @@ def paseo_owns_turn_ref() -> bool:
         plugin = config["plugins"]["better-paseo"]
         if not isinstance(plugin, dict) or plugin.get("enabled", True) is not True:
             return False
+        if "status" in plugin and plugin["status"] not in ("running", "ok"):
+            return False
         settings_path = os.path.join(home, "plugin-settings", "better-paseo", "presentation.json")
         with open(settings_path, encoding="utf-8") as fh:
             settings = json.load(fh)
@@ -872,10 +985,11 @@ def paseo_owns_turn_ref() -> bool:
             return False
         folder = settings["values"].get("turnReferencesDir", "")
         if isinstance(folder, str) and (folder := folder.strip()):
-            return "\0" not in folder and os.path.isabs(os.path.expanduser(folder))
+            if "\0" in folder or not os.path.isabs(os.path.expanduser(folder)):
+                return False
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
-    return True
+    return _paseo_receipt_allows_turn_ref(home)
 
 
 def paseo_ref_reminder() -> str:
