@@ -19,6 +19,8 @@ import os
 import re
 import socket
 import stat
+import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -127,7 +129,15 @@ _SERVER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _SSH_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}\Z")
 _NATS_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
-MAX_TOML_BYTES = 2 * 1024 * 1024
+_BAD_CHAR_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+MAX_CONFIG_BYTES = 1 * 1024 * 1024
+MAX_TOML_BYTES = MAX_CONFIG_BYTES
+MAX_SSH_CONNECT_TIMEOUT_S = 86400.0
 
 
 class FleetConfigError(ValueError):
@@ -293,15 +303,89 @@ def default_base_path(root: Path | None = None) -> Path:
     return (root or repo_root_from_here()) / "config" / "fleet.toml"
 
 
+def _has_forbidden_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) in _BAD_CHAR_CATEGORIES for ch in text)
+
+
+def _validate_fs_path(path: Any, where: str = "path") -> Path:
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise FleetConfigError(f"{where}: invalid path ({exc})") from exc
+    if isinstance(raw, bytes):
+        raise FleetConfigError(f"{where}: bytes path is not supported")
+    if not isinstance(raw, str):
+        raise FleetConfigError(f"{where}: invalid path type {type(raw).__name__}")
+    if not raw:
+        raise FleetConfigError(f"{where}: path must not be empty")
+    if _has_forbidden_chars(raw):
+        raise FleetConfigError(
+            f"{where}: path contains forbidden control, bidi, or surrogate characters"
+        )
+    return Path(raw)
+
+
+def _safe_home(environ: Mapping[str, str] | None = None) -> Path:
+    env = environ if environ is not None else os.environ
+    raw = env.get("HOME")
+    if not isinstance(raw, str) or not raw or not raw.strip():
+        raise FleetConfigError("HOME environment variable must be set and non-empty")
+    if raw != raw.strip():
+        raise FleetConfigError(
+            "HOME environment variable must not have leading or trailing whitespace"
+        )
+    if _has_forbidden_chars(raw):
+        raise FleetConfigError(
+            "HOME environment variable contains forbidden control, bidi, or surrogate characters"
+        )
+    home_path = Path(raw)
+    if not home_path.is_absolute():
+        raise FleetConfigError(f"HOME environment variable must be an absolute path: {raw!r}")
+    return home_path
+
+
+def _expand_user_path(
+    raw: str,
+    *,
+    home: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    where: str = "path",
+) -> Path:
+    if not isinstance(raw, str) or not raw:
+        raise FleetConfigError(f"{where}: path must be a non-empty string")
+    if raw != raw.strip():
+        raise FleetConfigError(f"{where}: path must not have leading or trailing whitespace")
+    if _has_forbidden_chars(raw):
+        raise FleetConfigError(
+            f"{where}: path contains forbidden control, bidi, or surrogate characters"
+        )
+    if not raw.startswith("~"):
+        return Path(raw)
+    if raw == "~":
+        return _validate_fs_path(home, "home") if home is not None else _safe_home(environ)
+    if not raw.startswith("~/"):
+        raise FleetConfigError(
+            f"{where}: refusing unsupported tilde expansion {raw!r} (only '~/...' is allowed)"
+        )
+    rest = raw[2:]
+    if rest.startswith(("/", "\\")):
+        raise FleetConfigError(f"{where}: refusing ambiguous tilde path {raw!r}")
+    base_home = _validate_fs_path(home, "home") if home is not None else _safe_home(environ)
+    return base_home / rest if rest else base_home
+
+
 def default_overlay_path(
     home: Path | None = None,
-    environ: dict[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> Path:
     env = environ if environ is not None else os.environ
     explicit = env.get("ADE_FLEET_OVERLAY")
-    if explicit:
-        return Path(explicit).expanduser()
-    return (home or Path.home()) / ".config" / "djbclark-ade" / "fleet.toml"
+    if explicit is not None and explicit != "":
+        if not isinstance(explicit, str):
+            raise FleetConfigError("ADE_FLEET_OVERLAY must be a string")
+        return _expand_user_path(explicit, home=home, environ=env, where="ADE_FLEET_OVERLAY")
+    base_home = _validate_fs_path(home, "home") if home is not None else _safe_home(env)
+    return base_home / ".config" / "djbclark-ade" / "fleet.toml"
 
 
 def _is_int(v: Any) -> bool:
@@ -309,7 +393,19 @@ def _is_int(v: Any) -> bool:
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
 def _check_unknown_keys(table: dict[str, Any], allowed: frozenset[str], where: str) -> None:
@@ -325,39 +421,117 @@ def _check_unknown_keys(table: dict[str, Any], allowed: frozenset[str], where: s
 
 def _read_toml_bytes(fd: int, path: Path) -> dict[str, Any]:
     try:
-        with os.fdopen(fd, "rb") as fh:
-            raw = fh.read(MAX_TOML_BYTES + 1)
+        fh = os.fdopen(fd, "rb")
+    except OSError as exc:
+        _close_fd(fd)
+        raise FleetConfigError(f"{path}: read failed: {exc.strerror or exc}") from exc
+    except BaseException:
+        _close_fd(fd)
+        raise
+    try:
+        with fh:
+            chunks: list[bytes] = []
+            total = 0
+            limit = MAX_CONFIG_BYTES + 1
+            while total < limit:
+                chunk = fh.read(min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
     except OSError as exc:
         raise FleetConfigError(f"{path}: read failed: {exc.strerror or exc}") from exc
-    if len(raw) > MAX_TOML_BYTES:
-        raise FleetConfigError(f"{path}: exceeds maximum size ({MAX_TOML_BYTES} bytes)")
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise FleetConfigError(f"{path}: exceeds maximum size ({MAX_CONFIG_BYTES} bytes)")
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FleetConfigError(f"{path}: invalid TOML ({exc})") from exc
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
         raise FleetConfigError(f"{path}: invalid TOML ({exc})") from exc
     if not isinstance(data, dict):
         raise FleetConfigError(f"{path}: root must be a TOML table")
     return data
 
 
-def read_base_toml(path: Path) -> dict[str, Any]:
-    """Read the tracked base config/fleet.toml safely."""
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise FleetConfigError(f"{path}: {exc.strerror or exc}") from exc
+def _verify_and_read_toml_fd(fd: int, path: Path, *, check_uid_and_mode: bool) -> dict[str, Any]:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
             raise FleetConfigError(f"{path}: not a regular file")
+        if check_uid_and_mode:
+            uid = os.geteuid()
+            if st.st_uid != uid:
+                raise FleetConfigError(
+                    f"{path}: unsafe owner uid {st.st_uid} (expected current uid {uid})"
+                )
+            if st.st_mode & 0o022:
+                raise FleetConfigError(
+                    f"{path}: unsafe permissions {stat.S_IMODE(st.st_mode):04o} "
+                    "(must not be group- or world-writable)"
+                )
+        if st.st_size > MAX_CONFIG_BYTES:
+            raise FleetConfigError(f"{path}: exceeds maximum size ({MAX_CONFIG_BYTES} bytes)")
     except FleetConfigError:
+        _close_fd(fd)
         raise
     except OSError as exc:
-        os.close(fd)
+        _close_fd(fd)
         raise FleetConfigError(f"{path}: {exc.strerror or exc}") from exc
+    except BaseException:
+        _close_fd(fd)
+        raise
     return _read_toml_bytes(fd, path)
+
+
+def read_base_toml(path: Path) -> dict[str, Any]:
+    """Read the tracked base config/fleet.toml safely."""
+    safe_path = _validate_fs_path(path, "base config")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(safe_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FleetConfigError(f"{safe_path}: refusing symlink (ELOOP)") from exc
+        raise FleetConfigError(f"{safe_path}: {exc.strerror or exc}") from exc
+    return _verify_and_read_toml_fd(fd, safe_path, check_uid_and_mode=False)
+
+
+def _read_safe_toml_entry(
+    open_name: str,
+    display_path: Path,
+    *,
+    check_uid_and_mode: bool,
+    dir_fd: int | None = None,
+) -> dict[str, Any] | None:
+    try:
+        lst = os.lstat(open_name, dir_fd=dir_fd) if dir_fd is not None else os.lstat(open_name)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise FleetConfigError(f"{display_path}: {exc.strerror or exc}") from exc
+
+    if stat.S_ISLNK(lst.st_mode):
+        raise FleetConfigError(f"{display_path}: refusing symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        raise FleetConfigError(f"{display_path}: not a regular file")
+
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = (
+            os.open(open_name, flags, dir_fd=dir_fd)
+            if dir_fd is not None
+            else os.open(open_name, flags)
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FleetConfigError(f"{display_path}: refusing symlink (ELOOP)") from exc
+        raise FleetConfigError(f"{display_path}: {exc.strerror or exc}") from exc
+
+    return _verify_and_read_toml_fd(fd, display_path, check_uid_and_mode=check_uid_and_mode)
 
 
 def read_safe_toml(path: Path, *, check_uid_and_mode: bool) -> dict[str, Any] | None:
@@ -367,63 +541,34 @@ def read_safe_toml(path: Path, *, check_uid_and_mode: bool) -> dict[str, Any] | 
     ``check_uid_and_mode=True``) files not owned by ``os.geteuid()`` or with
     group/world write bits (``0o022``) set.
     """
-    try:
-        lst = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise FleetConfigError(f"{path}: {exc.strerror or exc}") from exc
-
-    if stat.S_ISLNK(lst.st_mode):
-        raise FleetConfigError(f"{path}: refusing symlink")
-    if not stat.S_ISREG(lst.st_mode):
-        raise FleetConfigError(f"{path}: not a regular file")
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise FleetConfigError(f"{path}: refusing symlink (ELOOP)") from exc
-        raise FleetConfigError(f"{path}: {exc.strerror or exc}") from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            os.close(fd)
-            raise FleetConfigError(f"{path}: not a regular file")
-        if check_uid_and_mode:
-            uid = os.geteuid()
-            if st.st_uid != uid:
-                os.close(fd)
-                raise FleetConfigError(
-                    f"{path}: unsafe owner uid {st.st_uid} (expected current uid {uid})"
-                )
-            if st.st_mode & 0o022:
-                os.close(fd)
-                raise FleetConfigError(
-                    f"{path}: unsafe permissions {stat.S_IMODE(st.st_mode):04o} "
-                    "(must not be group- or world-writable)"
-                )
-    except FleetConfigError:
-        raise
-    except OSError as exc:
-        os.close(fd)
-        raise FleetConfigError(f"{path}: {exc.strerror or exc}") from exc
-
-    return _read_toml_bytes(fd, path)
+    safe_path = _validate_fs_path(path, "config path")
+    return _read_safe_toml_entry(
+        str(safe_path), safe_path, check_uid_and_mode=check_uid_and_mode
+    )
 
 
 def _require_nonempty_str(table: dict[str, Any], key: str, where: str) -> str:
     val = table.get(key)
     if not isinstance(val, str) or not val.strip():
         raise FleetConfigError(f"{where}: `{key}` must be a non-empty string")
+    if "\x00" in val:
+        raise FleetConfigError(f"{where}: `{key}` contains NUL byte")
+    if _has_forbidden_chars(val):
+        raise FleetConfigError(
+            f"{where}: `{key}` contains forbidden control, bidi, or surrogate characters"
+        )
     return val
 
 
 def _validate_str_list(val: Any, where: str) -> list[str]:
     if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
         raise FleetConfigError(f"{where} must be a list of non-empty strings")
+    if any("\x00" in x for x in val):
+        raise FleetConfigError(f"{where} contains NUL byte")
+    if any(_has_forbidden_chars(x) for x in val):
+        raise FleetConfigError(
+            f"{where} contains forbidden control, bidi, or surrogate characters"
+        )
     return list(val)
 
 
@@ -479,6 +624,8 @@ def _validate_profile(table: Any, where: str, *, require_all: bool) -> dict[str,
 
 
 def valid_host_name(name: str) -> bool:
+    if not isinstance(name, str) or _has_forbidden_chars(name):
+        return False
     return _HOST_NAME_RE.fullmatch(name) is not None
 
 
@@ -663,14 +810,24 @@ def _validate_fleet_document(
     elif require_base_defaults:
         raise FleetConfigError(f"{source}: [fleet].nats_prefix is required")
 
-    for key in ("beacon_stale_seconds", "ssh_connect_timeout_s"):
-        if key in fleet:
-            v = fleet[key]
-            if not _is_num(v) or float(v) <= 0:
-                raise FleetConfigError(f"{source}: [fleet].{key} must be a positive number")
-            out[key] = float(v)
-        elif require_base_defaults:
-            raise FleetConfigError(f"{source}: [fleet].{key} is required")
+    if "beacon_stale_seconds" in fleet:
+        v = fleet["beacon_stale_seconds"]
+        if not _is_num(v) or float(v) <= 0:
+            raise FleetConfigError(f"{source}: [fleet].beacon_stale_seconds must be a positive number")
+        out["beacon_stale_seconds"] = float(v)
+    elif require_base_defaults:
+        raise FleetConfigError(f"{source}: [fleet].beacon_stale_seconds is required")
+
+    if "ssh_connect_timeout_s" in fleet:
+        v = fleet["ssh_connect_timeout_s"]
+        if not _is_num(v) or not (0.0 < float(v) <= MAX_SSH_CONNECT_TIMEOUT_S):
+            raise FleetConfigError(
+                f"{source}: [fleet].ssh_connect_timeout_s must be a positive number "
+                f"<= {MAX_SSH_CONNECT_TIMEOUT_S:g}"
+            )
+        out["ssh_connect_timeout_s"] = float(v)
+    elif require_base_defaults:
+        raise FleetConfigError(f"{source}: [fleet].ssh_connect_timeout_s is required")
 
     for key in ("beacon_future_skew_seconds", "probe_cache_seconds"):
         if key in fleet:
@@ -860,6 +1017,31 @@ def load_fleet_config(
     def pick(key: str) -> Any:
         return overlay[key] if key in overlay else base.get(key)
 
+    def pick_float(key: str) -> float:
+        raw = pick(key)
+        try:
+            val = float(raw)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise FleetConfigError(
+                f"effective fleet config: [fleet].{key} invalid number ({exc})"
+            ) from exc
+        if not math.isfinite(val):
+            raise FleetConfigError(
+                f"effective fleet config: [fleet].{key} must be a finite number"
+            )
+        return val
+
+    def pick_int(key: str) -> int:
+        raw = pick(key)
+        if not _is_int(raw):
+            raise FleetConfigError(f"effective fleet config: [fleet].{key} must be an integer")
+        try:
+            return int(raw)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise FleetConfigError(
+                f"effective fleet config: [fleet].{key} invalid integer ({exc})"
+            ) from exc
+
     default_interactive = pick("default_interactive")
     if default_interactive is not None and default_interactive != "none":
         candidates = {h.name for h in hosts if h.interactive_candidate}
@@ -874,14 +1056,14 @@ def load_fleet_config(
         enabled=bool(pick("enabled")),
         default_interactive=default_interactive,
         nats_prefix=str(pick("nats_prefix")),
-        beacon_stale_seconds=float(pick("beacon_stale_seconds")),
-        beacon_future_skew_seconds=float(pick("beacon_future_skew_seconds")),
-        probe_cache_seconds=float(pick("probe_cache_seconds")),
-        ssh_connect_timeout_s=float(pick("ssh_connect_timeout_s")),
-        build_shadow_ttl_days=int(pick("build_shadow_ttl_days")),
-        max_host_rank_tradeoff=int(pick("max_host_rank_tradeoff")),
+        beacon_stale_seconds=pick_float("beacon_stale_seconds"),
+        beacon_future_skew_seconds=pick_float("beacon_future_skew_seconds"),
+        probe_cache_seconds=pick_float("probe_cache_seconds"),
+        ssh_connect_timeout_s=pick_float("ssh_connect_timeout_s"),
+        build_shadow_ttl_days=pick_int("build_shadow_ttl_days"),
+        max_host_rank_tradeoff=pick_int("max_host_rank_tradeoff"),
         default_build_os=str(pick("default_build_os")),
-        headless_mac_min_battery_pct=float(pick("headless_mac_min_battery_pct")),
+        headless_mac_min_battery_pct=pick_float("headless_mac_min_battery_pct"),
         headless_mac_require_ac_for_builds=bool(pick("headless_mac_require_ac_for_builds")),
         frontier_nats_ledger=bool(pick("frontier_nats_ledger") or False),
         profiles=merged_profiles,
@@ -917,18 +1099,10 @@ def load_repo_fleet_config(
     absent. Raises ``FleetConfigError`` on invalid TOML, symlink, unknown keys, or
     schema violations.
     """
-    repo_path = Path(repo_dir)
+    repo_path = _validate_fs_path(repo_dir, "repo_dir")
     if not repo_path.is_dir():
         raise FleetConfigError(f"{repo_path}: not a directory")
     ade_dir = repo_path / ".ade"
-    try:
-        ade_st = os.lstat(ade_dir)
-    except FileNotFoundError:
-        ade_st = None
-    except OSError as exc:
-        raise FleetConfigError(f"{ade_dir}: {exc.strerror or exc}") from exc
-    if ade_st is not None and stat.S_ISLNK(ade_st.st_mode):
-        raise FleetConfigError(f"{ade_dir}: refusing symlinked .ade directory")
     cfg_path = ade_dir / "fleet.toml"
 
     defaults: dict[str, Any] = {
@@ -947,7 +1121,51 @@ def load_repo_fleet_config(
         "max_untracked_file_mib": 10,
     }
 
-    raw = read_safe_toml(cfg_path, check_uid_and_mode=False)
+    raw: dict[str, Any] | None
+    if _O_DIRECTORY and os.open in os.supports_dir_fd and os.lstat in os.supports_dir_fd:
+        dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+        try:
+            ade_fd = os.open(ade_dir, dir_flags)
+        except FileNotFoundError:
+            return defaults
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FleetConfigError(f"{ade_dir}: refusing symlinked .ade directory") from exc
+            if exc.errno == errno.ENOTDIR:
+                try:
+                    ade_st = os.lstat(ade_dir)
+                except OSError:
+                    ade_st = None
+                if ade_st is not None and stat.S_ISLNK(ade_st.st_mode):
+                    raise FleetConfigError(f"{ade_dir}: refusing symlinked .ade directory") from exc
+                raise FleetConfigError(f"{ade_dir}: not a directory") from exc
+            raise FleetConfigError(f"{ade_dir}: {exc.strerror or exc}") from exc
+        try:
+            ade_st = os.fstat(ade_fd)
+            if not stat.S_ISDIR(ade_st.st_mode):
+                raise FleetConfigError(f"{ade_dir}: not a directory")
+            raw = _read_safe_toml_entry(
+                "fleet.toml", cfg_path, check_uid_and_mode=False, dir_fd=ade_fd
+            )
+        except FleetConfigError:
+            raise
+        except OSError as exc:
+            raise FleetConfigError(f"{ade_dir}: {exc.strerror or exc}") from exc
+        finally:
+            _close_fd(ade_fd)
+    else:
+        try:
+            ade_st = os.lstat(ade_dir)
+        except FileNotFoundError:
+            return defaults
+        except OSError as exc:
+            raise FleetConfigError(f"{ade_dir}: {exc.strerror or exc}") from exc
+        if stat.S_ISLNK(ade_st.st_mode):
+            raise FleetConfigError(f"{ade_dir}: refusing symlinked .ade directory")
+        if not stat.S_ISDIR(ade_st.st_mode):
+            raise FleetConfigError(f"{ade_dir}: not a directory")
+        raw = read_safe_toml(cfg_path, check_uid_and_mode=False)
+
     if raw is None:
         return defaults
 

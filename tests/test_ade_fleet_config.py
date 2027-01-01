@@ -349,3 +349,275 @@ def test_memory_settings_are_strict(tmp_path: Path, body: str, match: str):
     overlay = _write_overlay(tmp_path / "fleet.toml", body)
     with pytest.raises(fc.FleetConfigError, match=match):
         fc.load_fleet_config(root=REPO, overlay_path=overlay)
+
+
+@pytest.mark.parametrize(
+    "bad_home",
+    [
+        None,
+        "",
+        "   ",
+        " /valid/path",
+        "/valid/path ",
+        "/valid/path\n",
+        "relative/home",
+        "~/home",
+        "/example/\x00bad",
+        "/example/\x1bhome",
+        "/example/\u202ehome",
+        "/example/\ud800home",
+        "/example/\u2028home",
+        "/example/\u2029home",
+    ],
+)
+def test_safe_home_rejects_bad_home_without_pwd_fallback(
+    monkeypatch: pytest.MonkeyPatch, bad_home: str | None
+):
+    import pwd
+
+    monkeypatch.setattr(
+        pwd,
+        "getpwuid",
+        lambda _uid: (_ for _ in ()).throw(AssertionError("pwd fallback must not be used")),
+    )
+    monkeypatch.setattr(
+        Path,
+        "home",
+        staticmethod(lambda: (_ for _ in ()).throw(AssertionError("Path.home must not be used"))),
+    )
+    env: dict[str, str] = {} if bad_home is None else {"HOME": bad_home}
+    with pytest.raises(fc.FleetConfigError):
+        fc._safe_home(env)
+    with pytest.raises(fc.FleetConfigError):
+        fc.default_overlay_path(environ=env)
+    with pytest.raises(fc.FleetConfigError):
+        fc.default_overlay_path(environ={**env, "ADE_FLEET_OVERLAY": "~/fleet.toml"})
+
+
+def test_default_overlay_path_expands_safe_tilde(tmp_path: Path):
+    env = {"HOME": str(tmp_path), "ADE_FLEET_OVERLAY": "~/custom/fleet.toml"}
+    assert fc.default_overlay_path(environ=env) == tmp_path / "custom" / "fleet.toml"
+    assert fc.default_overlay_path(environ={"HOME": str(tmp_path)}) == (
+        tmp_path / ".config" / "djbclark-ade" / "fleet.toml"
+    )
+    assert fc.default_overlay_path(environ={"HOME": str(tmp_path), "ADE_FLEET_OVERLAY": ""}) == (
+        tmp_path / ".config" / "djbclark-ade" / "fleet.toml"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_overlay",
+    [
+        "   ",
+        " /abs/fleet.toml",
+        "/abs/fleet.toml ",
+        "/abs/fleet.toml\n",
+        "/abs/\x00fleet.toml",
+        "/abs/\x07fleet.toml",
+        "/abs/\u202efleet.toml",
+        "/abs/\ud800fleet.toml",
+        "/abs/\u2028fleet.toml",
+        "/abs/\u2029fleet.toml",
+        "~root/fleet.toml",
+        "~user/.config/fleet.toml",
+        "~//etc/passwd",
+        "~/\\etc/passwd",
+        "~\\fleet.toml",
+    ],
+)
+def test_default_overlay_path_rejects_unsafe_overlay_env(tmp_path: Path, bad_overlay: str):
+    env = {"HOME": str(tmp_path), "ADE_FLEET_OVERLAY": bad_overlay}
+    with pytest.raises(fc.FleetConfigError):
+        fc.default_overlay_path(environ=env)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        123,
+        b"/etc/hosts",
+        "",
+        "/example/\x00fleet.toml",
+        "/example/\x1bfleet.toml",
+        "/example/\u202efleet.toml",
+        "/example/\ud800fleet.toml",
+        "/example/\u2028fleet.toml",
+    ],
+)
+def test_toml_readers_and_repo_loader_reject_invalid_paths(bad_path: object):
+    with pytest.raises(fc.FleetConfigError):
+        fc.read_base_toml(bad_path)  # type: ignore[arg-type]
+    with pytest.raises(fc.FleetConfigError):
+        fc.read_safe_toml(bad_path, check_uid_and_mode=True)  # type: ignore[arg-type]
+    with pytest.raises(fc.FleetConfigError):
+        fc.load_repo_fleet_config(bad_path)  # type: ignore[arg-type]
+
+
+def test_toml_readers_reject_fifo_symlink_and_oversized(tmp_path: Path):
+    fifo = tmp_path / "pipe.toml"
+    os.mkfifo(fifo)
+    with pytest.raises(fc.FleetConfigError, match="not a regular file"):
+        fc.read_safe_toml(fifo, check_uid_and_mode=True)
+    with pytest.raises(fc.FleetConfigError, match="not a regular file"):
+        fc.read_base_toml(fifo)
+
+    real = _write_overlay(tmp_path / "real.toml", "schema_version = 1\n")
+    link = tmp_path / "link.toml"
+    link.symlink_to(real)
+    with pytest.raises(fc.FleetConfigError, match="symlink"):
+        fc.read_base_toml(link)
+
+    big = tmp_path / "big.toml"
+    big.write_bytes(b"\xff" * (fc.MAX_CONFIG_BYTES + 1))
+    os.chmod(big, 0o600)
+    with pytest.raises(fc.FleetConfigError, match="exceeds maximum size"):
+        fc.read_safe_toml(big, check_uid_and_mode=True)
+    with pytest.raises(fc.FleetConfigError, match="exceeds maximum size"):
+        fc.read_base_toml(big)
+
+    fd = os.open(big, os.O_RDONLY)
+    with pytest.raises(fc.FleetConfigError, match="exceeds maximum size"):
+        fc._read_toml_bytes(fd, big)
+
+
+def test_read_toml_bytes_closes_fd_when_fdopen_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = _write_overlay(tmp_path / "ok.toml", "schema_version = 1\n")
+    fd = os.open(cfg, os.O_RDONLY)
+    closed: list[int] = []
+    orig_close = os.close
+
+    def _fail_fdopen(_fd: int, _mode: str):
+        raise OSError(12, "cannot allocate memory")
+
+    def _track_close(target_fd: int) -> None:
+        closed.append(target_fd)
+        orig_close(target_fd)
+
+    monkeypatch.setattr(os, "fdopen", _fail_fdopen)
+    monkeypatch.setattr(os, "close", _track_close)
+    with pytest.raises(fc.FleetConfigError, match="read failed"):
+        fc._read_toml_bytes(fd, cfg)
+    assert closed == [fd]
+
+
+def test_close_fd_swallows_oserror(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(os, "close", lambda _fd: (_ for _ in ()).throw(OSError(9, "bad fd")))
+    fc._close_fd(999)
+
+
+def test_repo_fleet_config_rejects_symlinked_and_non_dir_ade(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "fleet.toml").write_text("schema = 1\n", encoding="utf-8")
+    (repo / ".ade").symlink_to(outside)
+    with pytest.raises(fc.FleetConfigError, match="symlinked .ade directory"):
+        fc.load_repo_fleet_config(repo)
+
+    dangling_repo = tmp_path / "dangling-repo"
+    dangling_repo.mkdir()
+    (dangling_repo / ".ade").symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(fc.FleetConfigError, match="symlinked .ade directory"):
+        fc.load_repo_fleet_config(dangling_repo)
+
+    fifo_repo = tmp_path / "fifo-repo"
+    fifo_repo.mkdir()
+    os.mkfifo(fifo_repo / ".ade")
+    with pytest.raises(fc.FleetConfigError, match="not a directory"):
+        fc.load_repo_fleet_config(fifo_repo)
+
+
+def test_is_num_and_huge_int_config_rejection(tmp_path: Path):
+    huge = 10**400
+    assert fc._is_num(huge) is False
+    assert fc._is_num(-huge) is False
+    assert fc._is_num(float("inf")) is False
+    assert fc._is_num(float("nan")) is False
+    assert fc._is_num(True) is False
+    assert fc._is_num(42.5) is True
+
+    ov_huge = _write_overlay(tmp_path / "huge.toml", f"[fleet]\nbeacon_stale_seconds = {huge}\n")
+    with pytest.raises(fc.FleetConfigError, match="positive number"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_huge)
+
+    ov_huge_timeout = _write_overlay(
+        tmp_path / "huge-timeout.toml", f"[fleet]\nssh_connect_timeout_s = {huge}\n"
+    )
+    with pytest.raises(fc.FleetConfigError, match="ssh_connect_timeout_s"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_huge_timeout)
+
+    ov_huge_profile = _write_overlay(
+        tmp_path / "huge-prof.toml", f"[fleet.profiles.headless]\nmax_compressor_s = {huge}\n"
+    )
+    with pytest.raises(fc.FleetConfigError, match="non-negative number"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_huge_profile)
+
+
+def test_ssh_connect_timeout_s_upper_bound(tmp_path: Path):
+    ov_ok = _write_overlay(tmp_path / "ok.toml", "[fleet]\nssh_connect_timeout_s = 86400\n")
+    assert fc.load_fleet_config(root=REPO, overlay_path=ov_ok).ssh_connect_timeout_s == 86400.0
+
+    ov_over = _write_overlay(tmp_path / "over.toml", "[fleet]\nssh_connect_timeout_s = 86400.5\n")
+    with pytest.raises(fc.FleetConfigError, match="86400"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov_over)
+
+
+def test_load_fleet_config_guards_pick_float_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ov = _write_overlay(tmp_path / "ok.toml", "[fleet]\nssh_connect_timeout_s = 5\n")
+    orig_validate = fc._validate_fleet_document
+
+    def _inject_huge(data: dict, source: str, **kwargs):
+        out = orig_validate(data, source, **kwargs)
+        if "ssh_connect_timeout_s" in out and source == str(ov):
+            out["ssh_connect_timeout_s"] = 10**400
+        return out
+
+    monkeypatch.setattr(fc, "_validate_fleet_document", _inject_huge)
+    with pytest.raises(fc.FleetConfigError, match="invalid number"):
+        fc.load_fleet_config(root=REPO, overlay_path=ov)
+
+
+@pytest.mark.parametrize("bad_char", ["\x00", "\x1b", "\n", "\u202e", "\u2028", "\ud800"])
+def test_control_bidi_surrogate_chars_rejected(bad_char: str):
+    assert fc.valid_host_name(f"host{bad_char}1") is False
+    assert fc.valid_host_name(123) is False  # type: ignore[arg-type]
+
+    with pytest.raises(fc.FleetConfigError):
+        fc._require_nonempty_str({"k": f"val{bad_char}"}, "k", "test")
+    with pytest.raises(fc.FleetConfigError):
+        fc._validate_str_list([f"item{bad_char}"], "test")
+
+    for field in ("name", "ssh_alias", "exec_path", "cgroup_slice"):
+        entry = {
+            "name": "ok-host",
+            "server_id": "srv_1",
+            "os": "linux",
+            "arch": "x86_64",
+        }
+        entry[field] = f"ok{bad_char}bad"
+        with pytest.raises(fc.FleetConfigError):
+            fc._validate_host(entry, 0, "test")
+
+    with pytest.raises(fc.FleetConfigError):
+        fc._validate_fleet_document(
+            {"fleet": {"nats_prefix": f"ade{bad_char}.v1"}},
+            "test",
+            require_schema=False,
+            require_base_defaults=False,
+        )
+
+
+def test_read_toml_bytes_catches_recursion_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = _write_overlay(tmp_path / "rec.toml", "schema_version = 1\n")
+
+    def _boom(_text: str):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(fc.tomllib, "loads", _boom)
+    with pytest.raises(fc.FleetConfigError, match="invalid TOML"):
+        fc.read_safe_toml(cfg, check_uid_and_mode=True)
