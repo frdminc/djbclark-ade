@@ -1,0 +1,2 @@
+### Fixed
+- Hardened `bin/deadline_wait.py` with safe `DEADLINE_WAIT_BEAT_EVERY` parsing, deadline name prefix/length enforcement, bounded positive `--budget`/`--heartbeat` conversion, guarded `budget_for` inputs, strict ASCII positive supervisor PID parsing, non-positive/non-`int` rejection in `pid_alive`, main-thread-only signal handling, and guaranteed `mark_dir` cleanup on wait errors (#1751).
