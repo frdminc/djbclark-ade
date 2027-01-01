@@ -1,0 +1,2 @@
+### Fixed
+- Hardened `bin/ade_fork_guard.py` against unsafe paths, symlink/FIFO/oversized TOML reads, malformed catalog/manifest schemas, unvalidated subprocess timeouts and `communicate()` `OSError`, ANSI/control/URL-credential output leaks in `first_detail_line()` (including non-RFC slash passwords while preserving `@user` paths), and malformed or control-character inputs across fork-protection predicates (#1805).
