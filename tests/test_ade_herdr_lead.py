@@ -147,3 +147,160 @@ def test_resolve_lead_own_pane_id_with_on_behalf_still_resolves_to_a_paseo_calle
     assert hl.resolve_lead("w3H:p2D", env, on_behalf=True) == UUID and not log.exists()
     assert hl.resolve_lead("herdr", env, on_behalf=True) == UUID and not log.exists()
     assert hl.resolve_lead("w9:p1", env, on_behalf=True) == BOUND and log.exists()  # another pane is bound as given
+
+
+@pytest.mark.parametrize("bad", [None, 123, ["herdr"], {"lead": "herdr"}, b"herdr"])
+def test_non_str_lead_value_is_rejected_or_false(bad):
+    assert hl.is_herdr_lead(bad) is False
+    with pytest.raises(ValueError, match="lead value must be a string"):
+        hl.pane_for(bad, {"HERDR_PANE_ID": "w3H:p2D"})
+    with pytest.raises(ValueError, match="lead value must be a string"):
+        hl.resolve_lead(bad, {"HERDR_PANE_ID": "w3H:p2D"})
+
+
+@pytest.mark.parametrize("bad_env", ["not-a-mapping", 42, [("HERDR_PANE_ID", "w3H:p2D")], object()])
+def test_non_mapping_env_is_rejected(bad_env):
+    with pytest.raises(ValueError, match="env must be a mapping"):
+        hl.pane_for("herdr", bad_env)
+    with pytest.raises(ValueError, match="env must be a mapping"):
+        hl.xmsg_bin(bad_env)
+    with pytest.raises(ValueError, match="env must be a mapping"):
+        hl.resolve_lead("herdr", bad_env)
+
+
+def test_xmsg_bin_blank_or_whitespace_uses_default_path():
+    default = str(Path(hl.__file__).resolve().parent / "xmsg")
+    for val in (None, "", "   ", "\t\n "):
+        assert hl.xmsg_bin({hl.XMSG_ENV: val}) == default
+    assert hl.xmsg_bin({}) == default
+    assert hl.xmsg_bin({hl.XMSG_ENV: "  /fake/xmsg  "}) == "/fake/xmsg"
+
+
+@pytest.mark.parametrize(
+    "bad_bin",
+    [
+        "/fake/xmsg\x00evil",
+        "/fake/xmsg\nextra",
+        "/fake/xmsg\r",
+        "/fake/xmsg\t",
+        "/fake/xmsg\x7f",
+        "-x",
+        "  --help",
+        123,
+        ["/fake/xmsg"],
+    ],
+)
+def test_xmsg_bin_rejects_invalid_values(bad_bin):
+    with pytest.raises(ValueError, match="invalid XMSG_BIN path"):
+        hl.xmsg_bin({hl.XMSG_ENV: bad_bin})
+    with pytest.raises(ValueError, match="cannot bind.*invalid XMSG_BIN path"):
+        hl.resolve_lead("herdr", {hl.XMSG_ENV: bad_bin, "HERDR_PANE_ID": "w3H:p2D"})
+
+
+def test_resolve_lead_sanitizes_env_and_passes_safe_subprocess_kwargs(monkeypatch):
+    seen = {}
+
+    class _Proc:
+        returncode = 0
+        stdout = f'{{"agentId": "{BOUND}"}}'
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return _Proc()
+
+    monkeypatch.setattr(hl.subprocess, "run", fake_run)
+    env = {
+        "HERDR_PANE_ID": "w3H:p2D",
+        "PASEO_AGENT_ID": None,
+        "OK_KEY": "ok-val",
+        "INT_VAL": 123,
+        "NUL_VAL": "bad\x00val",
+        "BAD\x00KEY": "nope",
+        99: "non-str-key",
+        hl.XMSG_ENV: "/fake/xmsg",
+    }
+    assert hl.resolve_lead("herdr", env) == BOUND
+    assert seen["cmd"] == ["/fake/xmsg", "herdr-bind", "--pane", "w3H:p2D", "--json"]
+    kwargs = seen["kwargs"]
+    assert kwargs["stdin"] is hl.subprocess.DEVNULL
+    assert kwargs["capture_output"] is True
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert kwargs["check"] is False
+    assert kwargs["timeout"] == hl.BIND_TIMEOUT_S
+    assert kwargs["env"] == {"HERDR_PANE_ID": "w3H:p2D", "OK_KEY": "ok-val", hl.XMSG_ENV: "/fake/xmsg"}
+
+
+@pytest.mark.parametrize(
+    "stdout,msg",
+    [
+        ("x" * (hl._MAX_STDOUT_BYTES + 1), "oversized"),
+        ("é" * (hl._MAX_STDOUT_BYTES // 2 + 1), "oversized"),
+        (b'{"agentId": "bad"}', "non-JSON"),
+        (12345, "non-JSON"),
+    ],
+)
+def test_resolve_lead_guards_stdout_size_and_type(monkeypatch, stdout, msg):
+    class _Proc:
+        returncode = 0
+        stderr = ""
+
+    _Proc.stdout = stdout
+    monkeypatch.setattr(hl.subprocess, "run", lambda *a, **kw: _Proc())
+    with pytest.raises(ValueError, match=msg):
+        hl.resolve_lead("herdr", {"HERDR_PANE_ID": "w3H:p2D"})
+
+
+def test_resolve_lead_handles_json_recursion_error(monkeypatch):
+    class _Proc:
+        returncode = 0
+        stdout = "{}"
+        stderr = ""
+
+    def raise_recursion(_text):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(hl.subprocess, "run", lambda *a, **kw: _Proc())
+    monkeypatch.setattr(hl.json, "loads", raise_recursion)
+    with pytest.raises(ValueError, match="non-JSON"):
+        hl.resolve_lead("herdr", {"HERDR_PANE_ID": "w3H:p2D"})
+
+
+@pytest.mark.parametrize("bad_id", [123, None, [BOUND], {"id": BOUND}])
+def test_resolve_lead_rejects_non_str_agent_id(monkeypatch, bad_id):
+    class _Proc:
+        returncode = 0
+        stdout = hl.json.dumps({"agentId": bad_id})
+        stderr = ""
+
+    monkeypatch.setattr(hl.subprocess, "run", lambda *a, **kw: _Proc())
+    with pytest.raises(ValueError, match="no agent id"):
+        hl.resolve_lead("herdr", {"HERDR_PANE_ID": "w3H:p2D"})
+
+
+def test_control_chars_are_sanitized_in_error_messages(monkeypatch):
+    with pytest.raises(ValueError) as exc_info:
+        hl.pane_for("w1:p4", {"HERDR_PANE_ID": "w3\x1b[31m\n\t:p2\x7f"})
+    msg = str(exc_info.value)
+    assert all(ord(c) >= 32 and ord(c) != 127 for c in msg)
+    assert "w3 [31m :p2" in msg
+
+    with pytest.raises(ValueError) as exc_info:
+        hl.pane_for("herdr\x1b[31m\r\nfoo\x7f", {})
+    msg = str(exc_info.value)
+    assert all(ord(c) >= 32 and ord(c) != 127 for c in msg)
+    assert "herdr [31m foo" in msg
+
+    class _Proc:
+        returncode = 2
+        stdout = ""
+        stderr = "boom\x1b[31m\n\tline2\r\n\x7fend"
+
+    monkeypatch.setattr(hl.subprocess, "run", lambda *a, **kw: _Proc())
+    with pytest.raises(ValueError) as exc_info:
+        hl.resolve_lead("herdr", {"HERDR_PANE_ID": "w3H:p2D"})
+    msg = str(exc_info.value)
+    assert all(ord(c) >= 32 and ord(c) != 127 for c in msg)
+    assert "exited 2: boom [31m line2 end" in msg
