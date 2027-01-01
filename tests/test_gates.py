@@ -6,11 +6,12 @@ touches the real ~/.local/state, aiuse or Paseo."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -249,3 +250,171 @@ def test_read_guard_state_with_nothing_readable_blocks():
     st = _read_guard({})
     assert "no Claude reading" in st["unknown"]
     assert "unknown" in g.judged_guard_block(st, STANDING, datetime.now(UTC))
+
+
+# -- hardening guards ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [10**400, -10**400, 1e300, -1e300, float("nan"), float("inf"), float("-inf"), True, False, "1", None])
+def test_is_num_rejects_overflow_non_finite_and_non_numeric(bad):
+    assert g.is_num(bad) is False
+
+
+@pytest.mark.parametrize("good", [0, 0.0, -0.0, 15, 15.5, -1.25])
+def test_is_num_accepts_finite_numbers(good):
+    assert g.is_num(good) is True
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "\t\n", "gates\x00.toml"])
+def test_toml_path_falls_back_on_blank_or_nul_env(raw, monkeypatch):
+    default = REPO / "config" / "gates.toml"
+    monkeypatch.setattr(g.os, "environ", {"GATES_TOML": raw})
+    assert g.toml_path() == default
+
+
+def test_toml_path_strips_valid_override(tmp_path, monkeypatch):
+    target = tmp_path / "gates.toml"
+    monkeypatch.setenv("GATES_TOML", f"  {target}  ")
+    assert g.toml_path() == target
+
+
+@pytest.mark.parametrize("value", [
+    "9999-12-31T23:59:59-23:59",
+    "0001-01-01T00:00:00+23:59",
+    "9999-12-31T23:59:59+24:00",
+    "0001-01-01T00:00:00+00:00+bad",
+    "not-a-date",
+    12345,
+    None,
+])
+def test_parse_utc_rejects_extreme_offset_and_invalid_values(value):
+    assert g.parse_utc(value) is None
+
+
+def test_parse_utc_catches_overflow_from_astimezone(monkeypatch):
+    class _OverflowDT:
+        tzinfo = UTC
+
+        def utcoffset(self):
+            return timedelta(0)
+
+        def astimezone(self, _tz):
+            raise OverflowError("date value out of range")
+
+    class _FakeDateTime:
+        @staticmethod
+        def fromisoformat(_value):
+            return _OverflowDT()
+
+    monkeypatch.setattr(g, "datetime", _FakeDateTime)
+    assert g.parse_utc("2026-10-26T16:00:00Z") is None
+
+
+def test_read_toml_rejects_oversized_file_and_allows_exact_limit(tmp_path, monkeypatch):
+    path = tmp_path / "gates.toml"
+    monkeypatch.setenv("GATES_TOML", str(path))
+
+    header = b"[frontier]\nfrontier1_judged = 0.0\n"
+    path.write_bytes(header + b"#" * (g._MAX_TOML_BYTES - len(header) + 1))
+    cfg, err = g.read_toml()
+    assert cfg is None and f"exceeds {g._MAX_TOML_BYTES} byte limit" in err
+
+    path.write_bytes(header + b"#" * (g._MAX_TOML_BYTES - len(header)))
+    cfg, err = g.read_toml()
+    assert err is None and cfg == {"frontier": {"frontier1_judged": 0.0}}
+
+
+def test_read_toml_rejects_file_growing_past_fstat_size(tmp_path, monkeypatch):
+    path = tmp_path / "gates.toml"
+    path.write_bytes(b"a = 1\n" + b"#" * g._MAX_TOML_BYTES)
+    monkeypatch.setenv("GATES_TOML", str(path))
+    real_fstat = os.fstat
+
+    class _FakeStat:
+        def __init__(self, st):
+            self.st_mode = st.st_mode
+            self.st_size = 1
+
+    monkeypatch.setattr(os, "fstat", lambda fd: _FakeStat(real_fstat(fd)))
+    cfg, err = g.read_toml()
+    assert cfg is None and f"exceeds {g._MAX_TOML_BYTES} byte limit" in err
+
+
+def test_read_toml_rejects_invalid_utf8(tmp_path, monkeypatch):
+    path = tmp_path / "gates.toml"
+    path.write_bytes(b"[frontier]\nkey = \"\xff\xfe\"\n")
+    monkeypatch.setenv("GATES_TOML", str(path))
+    cfg, err = g.read_toml()
+    assert cfg is None and "not valid TOML" in err
+
+
+def test_read_toml_rejects_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "real.toml"
+    target.write_text("[frontier]\nfrontier1_judged = 0.0\n")
+    link = tmp_path / "gates.toml"
+    link.symlink_to(target)
+    monkeypatch.setenv("GATES_TOML", str(link))
+    cfg, err = g.read_toml()
+    assert cfg is None and err
+
+
+@pytest.mark.parametrize("bad_guarded", ["not-a-dict", 123, ["a", "b"], None])
+def test_load_frontier_normalizes_negative_zero_and_guards_baseline_guarded(monkeypatch, bad_guarded):
+    import ade_config
+
+    class _FakeEff:
+        data = {
+            "gates": {
+                "frontier": {
+                    "frontier1_judged": -0.0,
+                    "frontier2_judged": 1.0,
+                }
+            }
+        }
+        provenance = {
+            "gates_source": "fake",
+            "gates_info": {
+                "source": "gates.toml",
+                "toml_error": None,
+                "baseline_guarded": bad_guarded,
+            },
+        }
+
+    monkeypatch.setattr(ade_config, "load_effective", lambda **_kw: _FakeEff())
+    out, info = g.load_frontier()
+    assert out["frontier1_judged"] == 0.0
+    assert math.copysign(1.0, out["frontier1_judged"]) == 1.0
+    assert out["frontier2_judged"] == 1.0
+    assert info["baseline_guarded"] == {}
+
+
+def test_judged_guard_block_empty_and_invalid_thresholds_fail_closed():
+    assert g.judged_guard_block(STATE_OK, {}, NOW) is None
+    msg_fable = g.judged_guard_block({**STATE_OK, "fable_left": 14.0}, {}, NOW)
+    assert msg_fable == "the frontier-1 cap has 14% left (floor 15%)"
+    msg_win = g.judged_guard_block({**STATE_OK, "remaining": 29.0}, {}, NOW)
+    assert "floor 30%" in msg_win
+
+    for bad_t in (None, "bad", [], 7):
+        assert g.judged_guard_block({**STATE_OK, "fable_left": 14.0}, bad_t, NOW) == "the frontier-1 cap has 14% left (floor 15%)"
+        assert "floor 30%" in g.judged_guard_block({**STATE_OK, "remaining": 29.0}, bad_t, NOW)
+
+    for bad_val in (float("nan"), float("inf"), True, 10**400, "10", None):
+        t = {"frontier1_window_min_left": bad_val, "frontier1_min_left": bad_val}
+        assert "floor 30%" in g.judged_guard_block({**STATE_OK, "remaining": 29.0}, t, NOW)
+        assert g.judged_guard_block({**STATE_OK, "fable_left": 14.0}, t, NOW) == "the frontier-1 cap has 14% left (floor 15%)"
+
+
+def test_judged_guard_block_handles_naive_extreme_and_non_datetime_now():
+    naive_now = NOW.replace(tzinfo=None)
+    assert g.judged_guard_block(STATE_OK, STANDING, naive_now) is None
+    assert "min old" in g.judged_guard_block(STATE_OK, STANDING, naive_now + timedelta(hours=1))
+
+    for bad_now in (
+        None,
+        "2026-10-26T16:00:00Z",
+        12345,
+        datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-23))),
+        datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=1))),
+    ):
+        assert g.judged_guard_block(STATE_OK, STANDING, bad_now) == "the Claude quota reading has no usable time"
+

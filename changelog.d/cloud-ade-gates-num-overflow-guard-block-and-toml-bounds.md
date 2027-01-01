@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `bin/ade_gates.py` against numeric overflow and malformed inputs: guarded `is_num` against `OverflowError` and non-finite floats, trimmed and rejected NUL-bearing `GATES_TOML` overrides in `toml_path`, caught `OverflowError` in `parse_utc`, enforced a 1 MiB byte cap, `O_NOFOLLOW`, and strict UTF-8 decoding in `read_toml`, guarded non-dict `baseline_guarded` and normalized `-0.0` to `0.0` in `load_frontier`, and validated `now` and threshold entries in `judged_guard_block` (fixing the `KeyError` when `frontier1_min_left` is absent) with regression tests in `tests/test_gates.py` (#1755).

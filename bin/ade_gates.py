@@ -28,6 +28,7 @@ were deleted with the quota gates; kept so older readers of `info["profile"]` st
 """
 from __future__ import annotations
 
+import math
 import os
 import stat
 import sys
@@ -48,17 +49,27 @@ FRONTIER_DEFAULTS = {
 }
 FRONTIER_REASON_MIN, FRONTIER_REASON_MAX = 10, 200
 GUARD_STATE_MAX_AGE_S = 30 * 60              # a Claude reading older than this proves nothing about the window
+_MAX_TOML_BYTES = 1024 * 1024                # 1 MiB cap for legacy direct TOML reads
 _LOGGED: set[str] = set()
 
 
 def toml_path() -> Path:
     """Legacy gates path (tests still set GATES_TOML). Effective reads go through ade_config."""
-    return Path(os.environ.get("GATES_TOML") or Path(__file__).resolve().parent.parent / "config" / "gates.toml")
+    raw = (os.environ.get("GATES_TOML") or "").strip()
+    if raw and "\x00" not in raw:
+        return Path(raw)
+    return Path(__file__).resolve().parent.parent / "config" / "gates.toml"
 
 
 def is_num(v: Any) -> bool:
     """A finite number a float can hold: bool, nan, inf and an integer too large for a float are not numbers."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e300
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        num = float(v)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and abs(num) < 1e300
 
 
 def _log_once(msg: str) -> None:
@@ -77,11 +88,11 @@ def parse_utc(value: Any) -> datetime | None:
         return None
     try:
         dt = datetime.fromisoformat(value.strip())
-    except ValueError:
+        if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
+            return None
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
-        return None
-    return dt.astimezone(UTC)
 
 
 NY = ZoneInfo("America/New_York")
@@ -96,14 +107,21 @@ def read_toml() -> tuple[dict[str, Any] | None, str | None]:
     """Legacy direct reader kept for tests (FIFO / non-regular probes). Prefer load_frontier."""
     path = toml_path()
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
                 return None, f"{path}: not a regular file"
-            return tomllib.load(fh), None
+            if st.st_size > _MAX_TOML_BYTES:
+                return None, f"{path}: exceeds {_MAX_TOML_BYTES} byte limit"
+            raw = fh.read(_MAX_TOML_BYTES + 1)
+        if len(raw) > _MAX_TOML_BYTES:
+            return None, f"{path}: exceeds {_MAX_TOML_BYTES} byte limit"
+        return tomllib.loads(raw.decode("utf-8", errors="strict")), None
     except OSError as e:
         return None, f"{path}: {e.strerror or e}"
-    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, ValueError, RecursionError) as e:
         return None, f"{path}: not valid TOML ({e})"
 
 
@@ -143,13 +161,14 @@ def load_frontier(now: datetime | None = None) -> tuple[dict[str, float], dict[s
     ginfo = eff.provenance.get("gates_info") if isinstance(eff.provenance, dict) else None
     if not isinstance(ginfo, dict):
         ginfo = {}
+    raw_guarded = ginfo.get("baseline_guarded")
     info = {
         "source": ginfo.get("source") or "code",
         "toml_error": ginfo.get("toml_error"),
         "toml_path": eff.provenance.get("gates_source") or str(toml_path()),
         "baseline": dict(frontier) if isinstance(frontier, dict) else dict(FRONTIER_DEFAULTS),
         "profile": None,
-        "baseline_guarded": dict(ginfo.get("baseline_guarded") or {}),
+        "baseline_guarded": dict(raw_guarded) if isinstance(raw_guarded, dict) else {},
     }
     if info["toml_error"]:
         _log_once(f"{info['toml_error']}; using the closed code defaults for frontier")
@@ -158,7 +177,8 @@ def load_frontier(now: datetime | None = None) -> tuple[dict[str, float], dict[s
     out = dict(FRONTIER_DEFAULTS)
     for k, v in frontier.items():
         if k in out and is_num(v):
-            out[k] = float(v)
+            num = float(v)
+            out[k] = 0.0 if num == 0.0 else num
     return out, info
 
 
@@ -209,18 +229,33 @@ def judged_guard_block(state: Any, t: dict[str, float], now: datetime) -> str | 
     checked = parse_utc(state.get("checked_at"))
     if checked is None:
         return "the Claude quota reading has no usable time"
-    age = (now - checked).total_seconds()
+    if not isinstance(now, datetime):
+        return "the Claude quota reading has no usable time"
+    if now.tzinfo is None:
+        now_utc = now.replace(tzinfo=UTC)
+    else:
+        try:
+            now_utc = now.astimezone(UTC)
+        except (OverflowError, OSError, ValueError):
+            return "the Claude quota reading has no usable time"
+    age = (now_utc - checked).total_seconds()
     if not -60 <= age <= GUARD_STATE_MAX_AGE_S:
         return f"the Claude quota reading is {age / 60:.0f} min old (limit {GUARD_STATE_MAX_AGE_S // 60})"
     left = state.get("remaining")
     if not is_num(left):
         return "the Claude quota reading has no window percentage"
-    floor = t.get("frontier1_window_min_left", FRONTIER_DEFAULTS["frontier1_window_min_left"])
+    thresholds = t if isinstance(t, dict) else {}
+    floor = thresholds.get("frontier1_window_min_left")
+    if not is_num(floor):
+        floor = FRONTIER_DEFAULTS["frontier1_window_min_left"]
     if left < floor:
         return f"the Claude subscription has {left:g}% left on its tightest window (floor {floor:g}%): the closed rules apply"
     fable = state.get("fable_left")
     if not is_num(fable):
         return "the frontier-1 cap reading (fable_left) is missing"
-    if fable < t.get("frontier1_min_left", FRONTIER_DEFAULTS["frontier1_min_left"]):
-        return f"the frontier-1 cap has {fable:g}% left (floor {t['frontier1_min_left']:g}%)"
+    fable_floor = thresholds.get("frontier1_min_left")
+    if not is_num(fable_floor):
+        fable_floor = FRONTIER_DEFAULTS["frontier1_min_left"]
+    if fable < fable_floor:
+        return f"the frontier-1 cap has {fable:g}% left (floor {fable_floor:g}%)"
     return None
