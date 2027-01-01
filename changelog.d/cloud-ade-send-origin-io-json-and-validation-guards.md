@@ -1,0 +1,3 @@
+### Security
+
+- Hardened `bin/ade_send_origin.py` with `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` bounded file I/O and atomic `0o600` cache writes, strict JSON/TOML parsing (duplicate-key, non-finite float, depth, and schema checks), bounded-stdout/timeout `Popen` daemon probing, strict `HOME`/`ADE_STATE_DIR`/`PASEO_HOST`/`PASEO_HOME` and host-selector validation (exact `type(x) is ...` checks and control/BiDi/surrogate/Unicode line-separator rejection), stricter CLI/argv parsing, and an O(N) idempotent `sanitize_diagnostic` scrubber for stderr diagnostics; added unit, security-probe, ANSI/control/BiDi, benign-preservation, and adversarial timing tests in `tests/test_ade_send_origin.py` (#1850).
