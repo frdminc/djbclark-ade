@@ -26,7 +26,14 @@ from ade_effect_ledger import (  # noqa: E402
     EffectUncertain,
     Replay,
     StaleEpoch,
+    _O_CLOEXEC,
+    _O_NOFOLLOW,
+    _O_NONBLOCK,
+    _coerce_ledger_path,
     _enable_wal,
+    _loads_strict,
+    _sanitize,
+    main,
 )
 
 
@@ -336,3 +343,200 @@ def test_same_epoch_claim_for_different_recorded_owner_is_uncertain(ledger):
     assert ledger.inspect("pending")["status"] == "uncertain"
     with pytest.raises(EffectUncertain):
         ledger.claim("pending", "digest", "lead-a", 1, 30)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"a": 1, "a": 2}',
+        '{"nested": [{"k": 1, "k": 2}]}',
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+        "-1e999",
+        '{"x": [1, 1e999]}',
+        "{not json",
+    ],
+)
+def test_loads_strict_claim_and_read_reject_corrupt_json(ledger, payload):
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        _loads_strict(payload)
+
+    ledger.claim("committed-key", "digest", "lead-a", 1, 30).commit("ok")
+    ledger.claim("failed-key", "digest", "lead-a", 1, 30).fail("err")
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        db.execute("UPDATE effects SET outcome = ? WHERE effect_key = ?", (payload, "committed-key"))
+        db.execute("UPDATE effects SET outcome = ? WHERE effect_key = ?", (payload, "failed-key"))
+
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        ledger.claim("committed-key", "digest", "lead-a", 1, 30)
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        ledger.claim("failed-key", "digest", "lead-a", 1, 30)
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        ledger.inspect("committed-key", show_outcome=True)
+
+
+def test_loads_strict_catches_recursion_error(ledger, monkeypatch):
+    ledger.claim("effect", "digest", "lead-a", 1, 30).commit("ok")
+    monkeypatch.setattr("ade_effect_ledger.json.loads", Mock(side_effect=RecursionError("deep")))
+
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        _loads_strict("{}")
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        ledger.claim("effect", "digest", "lead-a", 1, 30)
+    with pytest.raises(EffectError, match="corrupt ledger outcome JSON"):
+        ledger.inspect("effect", show_outcome=True)
+
+
+def test_journal_symlink_is_refused(ledger):
+    target = ledger.path.parent / "target"
+    target.write_bytes(b"")
+    target.chmod(0o600)
+    journal = Path(str(ledger.path) + "-journal")
+    journal.symlink_to(target)
+
+    with pytest.raises(EffectError, match="regular ledger file"):
+        ledger.list()
+    with pytest.raises(EffectError, match="regular ledger file"):
+        ledger.advance_epoch("lead-b", 2)
+
+
+def test_symlinked_parent_directory_is_refused(tmp_path):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    store = EffectLedger(link_dir / "ledger.sqlite")
+    with pytest.raises(EffectError, match="real directory"):
+        store.advance_epoch("lead-a", 1)
+    assert list(real_dir.iterdir()) == []
+
+    real_store = EffectLedger(real_dir / "ledger.sqlite")
+    real_store.advance_epoch("lead-a", 1)
+    with pytest.raises(EffectError, match="real directory"):
+        store.list()
+
+
+def test_prepare_opens_new_db_with_safe_flags(tmp_path, monkeypatch):
+    real_open = os.open
+    seen_flags = []
+
+    def tracking_open(path, flags, mode=0o777, *args, **kwargs):
+        seen_flags.append((flags, mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr("ade_effect_ledger.os.open", tracking_open)
+    store = EffectLedger(tmp_path / "state" / "ledger.sqlite")
+    store.advance_epoch("lead-a", 1)
+
+    expected = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    assert seen_flags == [(expected, 0o600)]
+
+
+@pytest.mark.parametrize("raw_db", ["", "   ", "foo/", "foo/.", "foo/..", ".", "..", "a\x1bb"])
+def test_cli_rejects_invalid_explicit_db(raw_db, capsys):
+    assert main(["--db", raw_db, "list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Traceback" not in captured.err
+    assert captured.err.startswith("ade_effect_ledger: ")
+
+
+class _BytesPath:
+    def __fspath__(self):
+        return b"ledger.sqlite"
+
+
+@pytest.mark.parametrize("raw", [b"ledger.sqlite", True, False, 123, _BytesPath(), "~", "~nobody/db"])
+def test_coerce_ledger_path_rejects_bad_types_and_tilde_user(raw):
+    with pytest.raises(ValueError):
+        _coerce_ledger_path(raw)
+
+
+@pytest.mark.parametrize("bad_home", [None, "", "   ", "relative/dir", "/bad\x0a", "/bad\x1bdir", "/bad\x7f"])
+def test_home_guards_for_default_and_tilde_paths(tmp_path, monkeypatch, bad_home):
+    monkeypatch.delenv("ADE_EFFECT_LEDGER_DB", raising=False)
+    if bad_home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", bad_home)
+    with pytest.raises(ValueError, match="HOME"):
+        EffectLedger()
+    with pytest.raises(ValueError, match="HOME"):
+        EffectLedger("~/ledger.sqlite")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ADE_EFFECT_LEDGER_DB", "")
+    assert EffectLedger().path == (tmp_path / ".local" / "state" / "ade" / "effect-ledger.sqlite").absolute()
+    assert EffectLedger("~/ledger.sqlite").path == (tmp_path / "ledger.sqlite").absolute()
+    assert EffectLedger("~//ledger.sqlite").path == (tmp_path / "ledger.sqlite").absolute()
+
+
+@pytest.mark.parametrize("lease", [True, False, 0, -5.0, float("nan"), float("inf"), float("-inf"), 10**400])
+def test_claim_rejects_invalid_and_overflowing_lease(ledger, lease):
+    with pytest.raises(ValueError):
+        ledger.claim("effect", "digest", "lead-a", 1, lease)
+    assert ledger.list() == []
+
+
+def test_claim_catches_overflow_error_on_deadline(ledger, monkeypatch):
+    class _OverflowTime:
+        def __add__(self, other):
+            raise OverflowError("deadline overflow")
+
+    monkeypatch.setattr("ade_effect_ledger.time.time", lambda: 1e308)
+    with pytest.raises(ValueError, match="representable future deadline"):
+        ledger.claim("effect", "digest", "lead-a", 1, sys.float_info.max)
+
+    monkeypatch.setattr("ade_effect_ledger.time.time", _OverflowTime)
+    with pytest.raises(ValueError, match="representable future deadline"):
+        ledger.claim("effect", "digest", "lead-a", 1, 10)
+    assert ledger.list() == []
+
+
+def test_settle_guards_claim_status_nan_and_recursion_error(ledger, monkeypatch):
+    claim = ledger.claim("effect", "digest", "lead-a", 1, 30)
+    with pytest.raises(ValueError, match="Claim"):
+        ledger._settle("not-a-claim", "committed", "ok")
+    with pytest.raises(ValueError, match="status"):
+        ledger._settle(claim, "bogus", "ok")
+    with pytest.raises(ValueError, match="strict JSON"):
+        claim.commit({"bad": float("inf")})
+    with pytest.raises(ValueError, match="strict JSON"):
+        claim.commit(object())
+
+    monkeypatch.setattr("ade_effect_ledger.json.dumps", Mock(side_effect=RecursionError("deep")))
+    with pytest.raises(ValueError, match="strict JSON"):
+        claim.commit("ok")
+    assert ledger.inspect("effect")["status"] == "claimed"
+
+
+def test_cli_allow_nan_false_sanitized_stderr_and_keyboard_interrupt(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(EffectLedger, "list", lambda self: [{"lease_until": float("nan")}])
+    assert main(["--db", str(tmp_path / "ledger.sqlite"), "list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "ade_effect_ledger:" in captured.err
+
+    noisy = "bad\x1b[31m\r\n\x7f\x85value"
+    assert _sanitize(noisy) == r"bad\x1b[31m\x0d\x0a\x7f\x85value"
+
+    def raise_noisy(self):
+        raise ValueError(noisy)
+
+    monkeypatch.setattr(EffectLedger, "list", raise_noisy)
+    assert main(["--db", str(tmp_path / "ledger.sqlite"), "list"]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert "\x7f" not in err
+    assert "\x85" not in err
+    assert r"\x1b[31m\x0d\x0a\x7f\x85" in err
+
+    def raise_interrupt(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(EffectLedger, "list", raise_interrupt)
+    assert main(["--db", str(tmp_path / "ledger.sqlite"), "list"]) == 130
+

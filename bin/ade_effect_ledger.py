@@ -18,6 +18,9 @@ from uuid import uuid4
 
 _APPLICATION_ID = 0x4144454C
 _BUSY_TIMEOUT_S = 5
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _EFFECTS = """CREATE TABLE effects (
     effect_key TEXT PRIMARY KEY NOT NULL,
     action_digest TEXT NOT NULL,
@@ -141,25 +144,123 @@ def _authority(db: sqlite3.Connection) -> tuple[str, int] | None:
     return tuple(row) if row is not None else None
 
 
+def _has_ctrl(value: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _sanitize(value: object) -> str:
+    return "".join(
+        f"\\x{ord(ch):02x}" if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F else ch
+        for ch in str(value)
+    )
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return value
+
+
+def _loads_strict(text: str) -> Any:
+    if not isinstance(text, str):
+        raise EffectError("corrupt ledger outcome JSON")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise EffectError("corrupt ledger outcome JSON") from exc
+
+
+def _safe_home() -> Path | None:
+    raw = os.environ.get("HOME", "")
+    if not raw.strip() or _has_ctrl(raw):
+        return None
+    home = Path(raw)
+    return home if home.is_absolute() else None
+
+
+def _coerce_ledger_path(raw: object, *, label: str = "ledger path") -> Path:
+    if isinstance(raw, bool) or isinstance(raw, (bytes, bytearray)):
+        raise ValueError(f"{label} must be a str or os.PathLike[str]")
+    if isinstance(raw, os.PathLike):
+        text = os.fspath(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise ValueError(f"{label} must be a str or os.PathLike[str]")
+    if not isinstance(text, str):
+        raise ValueError(f"{label} must be a str or os.PathLike[str]")
+    if not text or not text.strip():
+        raise ValueError(f"{label} must not be empty or contain only whitespace")
+    if _has_ctrl(text):
+        raise ValueError(f"{label} must not contain control characters")
+    seps = ("/", os.sep) + ((os.altsep,) if os.altsep else ())
+    normalized = text
+    for sep in seps:
+        if sep != "/":
+            normalized = normalized.replace(sep, "/")
+    if normalized.split("/")[-1] in ("", ".", ".."):
+        raise ValueError(f"{label} must refer to a file, not a directory")
+    if text.startswith("~"):
+        if len(text) == 1:
+            raise ValueError(f"{label} must refer to a file, not a directory")
+        if text[1] not in seps:
+            raise ValueError(f"{label} must not use ~user expansion")
+        home = _safe_home()
+        if home is None:
+            raise ValueError(f"{label} requires a valid absolute HOME for ~ expansion")
+        expanded = Path(str(home) + text[1:])
+    else:
+        expanded = Path(text)
+    return expanded.absolute()
+
+
 class EffectLedger:
     """One SQLite database per lead ownership chain on a local filesystem."""
 
     def __init__(self, path: Path | str | None = None) -> None:
         if path is None:
             configured = os.environ.get("ADE_EFFECT_LEDGER_DB", "")
-            if configured.isspace():
-                raise ValueError("ADE_EFFECT_LEDGER_DB must not contain only whitespace")
-            path = configured or "~/.local/state/ade/effect-ledger.sqlite"
-        self.path = Path(path).expanduser().absolute()
+            if configured:
+                self.path = _coerce_ledger_path(configured, label="ADE_EFFECT_LEDGER_DB")
+            else:
+                home = _safe_home()
+                if home is None:
+                    raise ValueError(
+                        "HOME must be set to a valid absolute path when ADE_EFFECT_LEDGER_DB is unset"
+                    )
+                self.path = (home / ".local" / "state" / "ade" / "effect-ledger.sqlite").absolute()
+        else:
+            self.path = _coerce_ledger_path(path)
 
     def _check_files(self) -> bool:
         exists = _check_private_file(self.path)
-        for suffix in ("-wal", "-shm"):
+        for suffix in ("-wal", "-shm", "-journal"):
             _check_private_file(Path(str(self.path) + suffix))
         return exists
 
     def _check_parent(self) -> None:
-        parent = self.path.parent.stat()
+        parent = self.path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode):
+            raise EffectError("ledger directory must be a real directory")
         if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
             raise EffectError("ledger directory must be owner-controlled")
 
@@ -169,7 +270,11 @@ class EffectLedger:
         if self._check_files():
             return
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(
+                self.path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                0o600,
+            )
         except FileExistsError:
             self._check_files()
         else:
@@ -225,7 +330,13 @@ class EffectLedger:
         _validate_text(effect_key, "effect_key")
         _validate_text(action_digest, "action_digest")
         _validate_authority(owner, epoch)
-        if type(lease_s) not in (int, float) or not 0 < lease_s < float("inf"):
+        if type(lease_s) not in (int, float):
+            raise ValueError("lease_s must be positive and finite")
+        try:
+            valid_lease = math.isfinite(lease_s) and lease_s > 0
+        except OverflowError as exc:
+            raise ValueError("lease_s must be positive and finite") from exc
+        if not valid_lease:
             raise ValueError("lease_s must be positive and finite")
         with self._write() as db:
             if _authority(db) != (owner, epoch):
@@ -236,13 +347,16 @@ class EffectLedger:
                 if row["action_digest"] != action_digest:
                     raise EffectConflict("effect key is bound to a different action digest")
                 if row["status"] == "committed":
-                    return Replay(json.loads(row["outcome"]))
+                    return Replay(_loads_strict(row["outcome"]))
                 if row["status"] == "failed":
-                    raise EffectFailed(json.loads(row["outcome"]))
+                    raise EffectFailed(_loads_strict(row["outcome"]))
                 if (row["owner"], row["epoch"]) != (owner, epoch) or row["lease_until"] <= now:
                     raise EffectUncertain("unsettled effect requires reconciliation")
                 raise EffectBusy("effect already has a live claim")
-            lease_until = now + lease_s
+            try:
+                lease_until = now + lease_s
+            except OverflowError as exc:
+                raise ValueError("lease_s must yield a representable future deadline") from exc
             if not math.isfinite(lease_until) or lease_until <= now:
                 raise ValueError("lease_s must yield a representable future deadline")
             token = uuid4().hex
@@ -253,7 +367,14 @@ class EffectLedger:
         return Claim(self, effect_key, owner, epoch, token)
 
     def _settle(self, claim: Claim, status: str, outcome: Any) -> None:
-        encoded = json.dumps(outcome, allow_nan=False, ensure_ascii=True)
+        if not isinstance(claim, Claim):
+            raise ValueError("claim must be a Claim")
+        if status not in ("committed", "failed"):
+            raise ValueError("status must be 'committed' or 'failed'")
+        try:
+            encoded = json.dumps(outcome, allow_nan=False, ensure_ascii=True)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError("outcome must be strict JSON-serializable") from exc
         with self._write() as db:
             if _authority(db) != (claim.owner, claim.epoch):
                 raise StaleEpoch("settlement requires the current lead owner and epoch")
@@ -296,7 +417,7 @@ class EffectLedger:
             ):
                 record["status"] = "uncertain"
             if show_outcome and record["outcome"] is not None:
-                record["outcome"] = json.loads(record["outcome"])
+                record["outcome"] = _loads_strict(record["outcome"])
             records.append(record)
         return records
 
@@ -311,22 +432,29 @@ class EffectLedger:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, help="ledger path (default: ADE_EFFECT_LEDGER_DB)")
+    parser.add_argument(
+        "--db",
+        type=str,
+        default=None,
+        help="ledger path (default: ADE_EFFECT_LEDGER_DB)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="show one effect as JSON")
     inspect.add_argument("effect_key")
     inspect.add_argument("--show-outcome", action="store_true")
     commands.add_parser("list", help="show effect metadata as a JSON array")
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         ledger = EffectLedger(args.db)
         result = (
             ledger.inspect(args.effect_key, show_outcome=args.show_outcome)
             if args.command == "inspect" else ledger.list()
         )
-        print(json.dumps(result, sort_keys=True))
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+    except KeyboardInterrupt:
+        return 130
     except (EffectError, OSError, sqlite3.Error, ValueError) as exc:
-        print(f"ade_effect_ledger: {exc}", file=sys.stderr)
+        print(f"ade_effect_ledger: {_sanitize(exc)}", file=sys.stderr)
         return 1
     return 0
 
