@@ -4,11 +4,14 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 HOOKS_DIR = Path(__file__).resolve().parents[2]
@@ -241,3 +244,403 @@ def test_hook_main_nudge_state_failures_fail_silent(monkeypatch, tmp_path, repo,
     content = files[0].read_text()
     assert "compacted: true\n" in content
     assert "pending_hard_handoff" not in content
+
+
+def _extract_frontmatter(content):
+    lines = content.splitlines()
+    assert lines[0] == "---"
+    end = lines.index("---", 1)
+    fm_lines = lines[1:end]
+    return fm_lines, yaml.safe_load("\n".join(fm_lines))
+
+
+def _setup_fake_enricher(monkeypatch, fake_home):
+    tools = fake_home / ".claude" / "hooks" / "handoff-tools"
+    venv_py = tools / ".venv" / "bin" / "python"
+    enricher = tools / "enrich_checkpoint.py"
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text("#!/usr/bin/env python3\n")
+    enricher.write_text("")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    return venv_py, enricher
+
+
+@pytest.mark.parametrize("raw", ["[]", "null", '"x"', "123"])
+def test_hook_main_non_dict_json_stdin_writes_valid_sidecar_and_exits_0(tmp_path, repo, raw):
+    env = dict(os.environ)
+    env["HOME"] = str(tmp_path)
+    env["HANDOFF_ENRICH"] = "0"
+    res = subprocess.run(
+        [sys.executable, str(HOOKS_DIR / "precompact_handoff.py")],
+        cwd=repo,
+        input=raw,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    state_root = tmp_path / ".local" / "state" / "handoffs"
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    content = files[0].read_text()
+    fm_lines, parsed = _extract_frontmatter(content)
+    assert len(fm_lines) == 10
+    assert parsed["compacted"] is True
+    assert parsed["trigger"] == "unknown"
+    assert parsed["session_id"] == "unknown"
+    assert "transcript_path: " in fm_lines
+    assert parsed["transcript_path"] is None
+    assert "pending_hard_handoff" not in parsed
+
+
+def test_hook_main_getcwd_filenotfound_falls_back_to_no_git_root(monkeypatch, tmp_path):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.setattr(os, "getcwd", lambda: (_ for _ in ()).throw(FileNotFoundError("cwd gone")))
+    git_calls = []
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: git_calls.append((args, cwd)) or "")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-gone", "trigger": "manual"})))
+
+    precompact_handoff.hook_main()
+
+    assert git_calls == []
+    files = list((state_root / "no-git" / "root").glob("precompact-*.md"))
+    assert len(files) == 1
+    _, parsed = _extract_frontmatter(files[0].read_text())
+    assert parsed["repo"] == "no-git"
+    assert parsed["workspace"] == "root"
+    assert parsed["branch"] == "(not a git tree)"
+    assert parsed["head_sha"] is None
+    assert parsed["session_id"] == "sess-gone"
+    assert parsed["trigger"] == "manual"
+
+
+def test_yaml_scalar_preserves_normal_strings_and_coerces_invalid():
+    for normal in ("auto", "sess-123", "dir/transcript.jsonl", "main", "(not a git tree)", "deadbeef", ""):
+        assert precompact_handoff._yaml_scalar(normal, "") == normal
+    assert precompact_handoff._yaml_scalar(123, "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar([], "") == ""
+    assert precompact_handoff._yaml_scalar("   \r\n\x00  ", "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar("a\x00\x07\x1b\x7fb", "") == "ab"
+
+
+def test_hook_main_frontmatter_sanitizes_control_chars_and_blocks_yaml_injection(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+
+    def fake_git(args, cwd):
+        if args == ["branch", "--show-current"]:
+            return "main\nworkspace: hijacked\x00\x1f\x7f"
+        if args == ["rev-parse", "HEAD"]:
+            return "abc123\nextra: yes"
+        return ""
+
+    monkeypatch.setattr(precompact_handoff, "run_git", fake_git)
+    payload = {
+        "session_id": "s1\r\ninjected: true\x00\x07\x1b\x7f",
+        "trigger": "auto\ncompacted: false\u2028evil: 1",
+        "transcript_path": "dir/transcript.jsonl\rrepo: other\x01",
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    precompact_handoff.hook_main()
+
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    fm_lines, parsed = _extract_frontmatter(files[0].read_text())
+    expected_keys = {
+        "schema_version",
+        "compacted",
+        "trigger",
+        "updated_at",
+        "session_id",
+        "transcript_path",
+        "repo",
+        "workspace",
+        "branch",
+        "head_sha",
+    }
+    assert len(fm_lines) == len(expected_keys)
+    assert set(parsed.keys()) == expected_keys
+    assert [line.split(":", 1)[0] for line in fm_lines] == [
+        "schema_version",
+        "compacted",
+        "trigger",
+        "updated_at",
+        "session_id",
+        "transcript_path",
+        "repo",
+        "workspace",
+        "branch",
+        "head_sha",
+    ]
+    joined = "\n".join(fm_lines)
+    for bad in ("\r", "\x00", "\x01", "\x07", "\x1b", "\x1f", "\x7f", "\u2028"):
+        assert bad not in joined
+    assert parsed["compacted"] is True
+    assert parsed["repo"] == "standalone-repo"
+    assert parsed["workspace"] == "root"
+    assert "injected" not in parsed
+    assert "evil" not in parsed
+    assert "extra" not in parsed
+
+
+def test_yaml_scalar_strips_lone_surrogates_and_c1_controls():
+    assert precompact_handoff._yaml_scalar("\ud800", "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar("\udfff", "") == ""
+    assert precompact_handoff._yaml_scalar("a\ud800\udfffb", "") == "ab"
+    assert precompact_handoff._yaml_scalar("a\ud800b: c", "") == '"ab: c"'
+    assert precompact_handoff._yaml_scalar("\x80", "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar("\x9b", "") == ""
+    assert precompact_handoff._yaml_scalar("a\x80\x9bb", "") == "ab"
+    assert precompact_handoff._yaml_scalar("a\x85b", "") == "a b"
+
+
+def test_hook_main_lone_surrogate_json_writes_valid_utf8_sidecar(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id": "s\\ud800x", "trigger": "auto"}'))
+
+    precompact_handoff.hook_main()
+
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    assert list(state_root.rglob("*.tmp")) == []
+    content = files[0].read_text(encoding="utf-8")
+    assert "\ufffd" not in content
+    fm_lines, parsed = _extract_frontmatter(content)
+    assert len(fm_lines) == 10
+    assert parsed["session_id"] == "sx"
+    assert parsed["trigger"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("raw_repo", "raw_task", "expected_repo", "expected_task"),
+    [
+        ("my-repo\ninjected: true", "my-task: value", "my-repo injected: true", "my-task: value"),
+        ("my-repo: value", "my-task\ninjected: true", "my-repo: value", "my-task injected: true"),
+    ],
+)
+def test_hook_main_repo_and_workspace_block_yaml_injection(
+    monkeypatch, tmp_path, repo, raw_repo, raw_task, expected_repo, expected_task
+):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(precompact_handoff, "resolve_workspace", lambda _cwd: (raw_repo, raw_task))
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-rw", "trigger": "auto"})))
+
+    precompact_handoff.hook_main()
+
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    assert list(state_root.rglob("*.tmp")) == []
+    fm_lines, parsed = _extract_frontmatter(files[0].read_text(encoding="utf-8"))
+    assert len(fm_lines) == 10
+    assert "injected" not in parsed
+    assert parsed["repo"] == expected_repo
+    assert parsed["workspace"] == expected_task
+
+
+def test_hook_main_sidecar_fdopen_failure_closes_fd_and_cleans_tmp(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-fd", "trigger": "auto"})))
+
+    real_mkstemp = tempfile.mkstemp
+    real_close = os.close
+    recorded_fds = []
+    closed_fds = []
+
+    def spy_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        recorded_fds.append(fd)
+        return fd, path
+
+    def spy_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def fail_fdopen(*args, **kwargs):
+        raise OSError("fdopen boom")
+
+    monkeypatch.setattr(tempfile, "mkstemp", spy_mkstemp)
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    monkeypatch.setattr(os, "close", spy_close)
+
+    precompact_handoff.hook_main()
+
+    assert len(recorded_fds) == 1
+    assert recorded_fds[0] in closed_fds
+    assert list(state_root.rglob("*.tmp")) == []
+    assert list(state_root.rglob("precompact-*.md")) == []
+
+
+@pytest.mark.parametrize("bad_transcript", [123, [], "", "   ", "a\x00b"])
+def test_hook_main_invalid_transcript_path_does_not_launch_enricher(monkeypatch, tmp_path, repo, bad_transcript):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    fake_home = tmp_path / "home"
+    _setup_fake_enricher(monkeypatch, fake_home)
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setenv("HANDOFF_ENRICH", "1")
+    monkeypatch.chdir(repo)
+    popen_calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: popen_calls.append((args, kwargs)))
+    monkeypatch.setattr(
+        sys, "stdin",
+        io.StringIO(json.dumps({"session_id": "sess-tr", "trigger": "auto", "transcript_path": bad_transcript})),
+    )
+
+    precompact_handoff.hook_main()
+
+    assert popen_calls == []
+    assert len(list(state_root.rglob("precompact-*.md"))) == 1
+
+
+def test_hook_main_symlinked_enrich_log_is_not_followed(monkeypatch, tmp_path, repo):
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("O_NOFOLLOW unavailable")
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    fake_home = tmp_path / "home"
+    _setup_fake_enricher(monkeypatch, fake_home)
+    state_dir = state_root / "standalone-repo" / "root"
+    state_dir.mkdir(parents=True)
+    target = tmp_path / "outside.log"
+    target.write_text("untouched")
+    enrich_log = state_dir / "enrich.log"
+    enrich_log.symlink_to(target)
+
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setenv("HANDOFF_ENRICH", "1")
+    monkeypatch.chdir(repo)
+    popen_calls = []
+
+    def spy_popen(*args, **kwargs):
+        popen_calls.append((args, kwargs))
+        kwargs["stdout"].write("pwned")
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    transcript = str(tmp_path / "transcript.jsonl")
+    monkeypatch.setattr(
+        sys, "stdin",
+        io.StringIO(json.dumps({"session_id": "sess-sym", "trigger": "auto", "transcript_path": transcript})),
+    )
+
+    precompact_handoff.hook_main()
+
+    assert popen_calls == []
+    assert enrich_log.is_symlink()
+    assert target.read_text() == "untouched"
+
+
+def test_hook_main_enrich_log_fdopen_failure_closes_fd_and_skips_popen(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    fake_home = tmp_path / "home"
+    _setup_fake_enricher(monkeypatch, fake_home)
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setenv("HANDOFF_ENRICH", "1")
+    monkeypatch.chdir(repo)
+
+    real_fdopen = os.fdopen
+    real_close = os.close
+    real_open = os.open
+    log_fds = []
+    closed_fds = []
+    popen_calls = []
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        fd = real_open(path, flags, mode, *args, **kwargs)
+        if Path(path).name == "enrich.log":
+            log_fds.append(fd)
+        return fd
+
+    def spy_fdopen(fd, *args, **kwargs):
+        if fd in log_fds:
+            raise OSError("log fdopen boom")
+        return real_fdopen(fd, *args, **kwargs)
+
+    def spy_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "fdopen", spy_fdopen)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: popen_calls.append((args, kwargs)))
+    transcript = str(tmp_path / "transcript.jsonl")
+    monkeypatch.setattr(
+        sys, "stdin",
+        io.StringIO(json.dumps({"session_id": "sess-logfd", "trigger": "auto", "transcript_path": transcript})),
+    )
+
+    precompact_handoff.hook_main()
+
+    assert len(log_fds) == 1
+    assert log_fds[0] in closed_fds
+    assert popen_calls == []
+
+
+def test_hook_main_launches_enricher_with_valid_transcript_and_private_log(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    fake_home = tmp_path / "home"
+    venv_py, enricher = _setup_fake_enricher(monkeypatch, fake_home)
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setenv("HANDOFF_ENRICH", "1")
+    monkeypatch.chdir(repo)
+    popen_calls = []
+
+    def spy_popen(cmd, **kwargs):
+        popen_calls.append((cmd, kwargs))
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    transcript = str(tmp_path / "transcript.jsonl")
+    monkeypatch.setattr(
+        sys, "stdin",
+        io.StringIO(json.dumps({"session_id": "sess-ok", "trigger": "auto", "transcript_path": transcript})),
+    )
+
+    precompact_handoff.hook_main()
+
+    assert len(popen_calls) == 1
+    cmd, kwargs = popen_calls[0]
+    assert cmd[0] == str(venv_py)
+    assert cmd[1] == str(enricher)
+    assert Path(cmd[2]).name.startswith("precompact-")
+    assert cmd[3] == transcript
+    assert kwargs["start_new_session"] is True
+    log_path = state_root / "standalone-repo" / "root" / "enrich.log"
+    assert log_path.exists()
+    assert (stat.S_IMODE(log_path.stat().st_mode) & 0o077) == 0

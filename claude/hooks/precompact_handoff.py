@@ -170,6 +170,33 @@ def run_git(args, cwd):
         return ""
 
 
+_YAML_SPECIAL_START = "-?:,[]{}#&*!|>'\"%@`"
+
+
+def _yaml_scalar(value, default=""):
+    """Return a single-line YAML frontmatter scalar with control and surrogate chars stripped."""
+    if not isinstance(value, str):
+        return default
+    cleaned = value.translate({0x0D: " ", 0x0A: " ", 0x85: " ", 0x2028: " ", 0x2029: " "})
+    cleaned = "".join(
+        ch for ch in cleaned
+        if 0x20 <= ord(ch) != 0x7F
+        and not (0x80 <= ord(ch) <= 0x9F)
+        and not (0xD800 <= ord(ch) <= 0xDFFF)
+    )
+    if not cleaned.strip():
+        return default
+    if (
+        ": " in cleaned
+        or cleaned.endswith(":")
+        or " #" in cleaned
+        or cleaned[0] in _YAML_SPECIAL_START
+        or cleaned != cleaned.strip()
+    ):
+        return json.dumps(cleaned, ensure_ascii=False)
+    return cleaned
+
+
 def hook_main():
     try:
         raw = sys.stdin.read()
@@ -179,15 +206,25 @@ def hook_main():
         data = json.loads(raw) if raw.strip() else {}
     except Exception:  # noqa: BLE001 - unparsable hook input reads as empty
         data = {}
+    if not isinstance(data, dict):
+        data = {}
 
-    resolved = resolve_workspace(os.getcwd())
-    repo, task = resolved
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
 
-    cwd = os.getcwd()
-    branch = run_git(["branch", "--show-current"], cwd) or "(not a git tree)"
-    head_sha = run_git(["rev-parse", "HEAD"], cwd)
-    dirty_lines = run_git(["status", "--porcelain"], cwd).splitlines()[:40]
-    dirty = "\n".join(dirty_lines)
+    if cwd is None:
+        repo, task = ("no-git", "root")
+        branch = "(not a git tree)"
+        head_sha = ""
+        dirty = ""
+    else:
+        repo, task = resolve_workspace(cwd)
+        branch = run_git(["branch", "--show-current"], cwd) or "(not a git tree)"
+        head_sha = run_git(["rev-parse", "HEAD"], cwd)
+        dirty_lines = run_git(["status", "--porcelain"], cwd).splitlines()[:40]
+        dirty = "\n".join(dirty_lines)
 
     state_dir = STATE_ROOT / repo / task
     try:
@@ -204,14 +241,14 @@ def hook_main():
         "---",
         "schema_version: 1",
         "compacted: true",
-        f"trigger: {data.get('trigger', 'unknown')}",
+        f"trigger: {_yaml_scalar(data.get('trigger'), 'unknown')}",
         f"updated_at: {now.strftime('%Y-%m-%dT%H:%M:%S%z')}",
-        f"session_id: {session_id}",
-        f"transcript_path: {data.get('transcript_path', '')}",
-        f"repo: {repo}",
-        f"workspace: {task}",
-        f"branch: {branch}",
-        f"head_sha: {head_sha}",
+        f"session_id: {_yaml_scalar(session_id, 'unknown')}",
+        f"transcript_path: {_yaml_scalar(data.get('transcript_path'), '')}",
+        f"repo: {_yaml_scalar(repo, 'no-git')}",
+        f"workspace: {_yaml_scalar(task, 'root')}",
+        f"branch: {_yaml_scalar(branch, '(not a git tree)')}",
+        f"head_sha: {_yaml_scalar(head_sha, '')}",
     ]
     if pending_hard:
         frontmatter.append("pending_hard_handoff: true")
@@ -237,11 +274,13 @@ def hook_main():
     body_lines.append("")
     body = "\n".join(body_lines)
     sidecar = state_dir / f"precompact-{ts_file}.md"
+    fd = None
     tmp = None
     try:
         fd, tmp = tempfile.mkstemp(dir=state_dir,
                                    prefix=".precompact.", suffix=".tmp")
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+            fd = None
             f.write(body)
         os.replace(tmp, sidecar)
     except Exception:  # noqa: BLE001 - sidecar write failed: drop the temp file; a hook must never block compaction
@@ -251,6 +290,12 @@ def hook_main():
             except Exception:  # noqa: BLE001 - best-effort temp-file cleanup
                 pass
         return
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:  # noqa: BLE001 - best-effort close inside a hook
+                pass
 
     # Best-effort detached enrichment (Agent SDK + Haiku mines the
     # transcript). Single-shot detach; never blocks or fails compaction.
@@ -260,14 +305,33 @@ def hook_main():
     venv_py = tools / ".venv" / "bin" / "python"
     enricher = tools / "enrich_checkpoint.py"
     transcript = data.get("transcript_path", "")
-    if venv_py.exists() and enricher.exists() and transcript:
+    if (
+        venv_py.exists()
+        and enricher.exists()
+        and isinstance(transcript, str)
+        and bool(transcript.strip())
+        and "\x00" not in transcript
+    ):
+        log_fd = None
         try:
-            with open(state_dir / "enrich.log", "a") as log:
+            log_fd = os.open(
+                state_dir / "enrich.log",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(log_fd, "a") as log:
+                log_fd = None
                 subprocess.Popen(
                     [str(venv_py), str(enricher), str(sidecar), transcript],
                     stdout=log, stderr=log, start_new_session=True)
         except Exception:  # noqa: BLE001 - the enricher launch is best effort; a hook must never block compaction
             pass
+        finally:
+            if log_fd is not None:
+                try:
+                    os.close(log_fd)
+                except Exception:  # noqa: BLE001 - best-effort close inside a hook
+                    pass
 
 
 def main():
