@@ -118,7 +118,7 @@ real directories owned by you (Claude creates transcripts at 755 inside it); `st
 
 `bin/ade-claude-account` (module `bin/ade_claude_account.py`, config `config/claude-accounts.toml`): `status [ID] [--json]` (exit 0
 all ready, 1 not ready, 2 bad config), `provider ID`, `login ID`, and `prepare ID` (the only writer: profile dir, plus its parent only when that is missing; exit 3 and nothing written on a REFUSED path). `status` is read-only: it reads `<dir>/.claude.json`
-(`oauthAccount.emailAddress` only), the Paseo provider's `env.CLAUDE_CONFIG_DIR`, and asks the Keychain whether the hashed item
+(`oauthAccount.emailAddress` only), the Paseo provider's `env.CLAUDE_CONFIG_DIR`, checks that the provider is registered in both `ade-yolo` tables (`YOLO_BY_PROVIDER` in `plugins/ade-yolo/server/yolo-lib.mjs` and `YOLO_MODE_BY_PROVIDER` in `bin/paseo_yolo.py`), and asks the Keychain whether the hashed item
 exists (attribute lookup, never `-w`, so no decryption and no prompt). It never writes `~/.paseo/config.json`, never signs in and
 never prints a credential. Tests: `tests/test_ade_claude_account.py`.
 

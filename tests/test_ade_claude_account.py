@@ -115,10 +115,10 @@ def _ready_fixture(tmp_path: Path, *, keychain: bool = True, plain: bool = False
     (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": email}}))
     if plain:
         (d / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {}}))
-    acct = A.Account("pro", "pro@example.org", str(d), "claude-pro", "Claude (Pro)")
+    acct = A.Account("pro", "pro@example.org", str(d), "claude-mit", "Claude (Pro)")
     A.prepare(acct, home)
     cfg = tmp_path / "paseo.json"
-    cfg.write_text(json.dumps({"agents": {"providers": {"claude-pro": A.provider_entry(acct)}}}))
+    cfg.write_text(json.dumps({"agents": {"providers": {"claude-mit": A.provider_entry(acct)}}}))
     return acct, cfg, _runner(keychain), home
 
 
@@ -151,7 +151,7 @@ def test_no_credential_is_not_ready(tmp_path):
 
 def test_provider_missing_or_pointing_elsewhere_is_not_ready(tmp_path):
     acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
-    cfg.write_text(json.dumps({"agents": {"providers": {"claude-pro": {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}}}}))
+    cfg.write_text(json.dumps({"agents": {"providers": {"claude-mit": {"extends": "claude", "env": {"CLAUDE_CONFIG_DIR": "/elsewhere"}}}}}))
     row = A.status_row(acct, paseo_config=cfg, run=run, home=home)
     assert row["checks"]["paseo_provider_defined"] and not row["checks"]["paseo_provider_points_here"]
     assert "paseo reload" in row["next"]
@@ -418,3 +418,198 @@ def test_guard_inode_check_catches_an_alias_that_realpath_cannot_resolve(tmp_pat
     assert A._is_default_login_dir(str(alias / ".claude" / "x"), real_home) is True
     assert A._is_default_login_dir(str(alias), real_home) is True
     assert A._is_default_login_dir(str(alias / "other"), real_home) is False
+
+
+# --- ade-yolo registration check (Carried 151(3)) --------------------------------------------------------------------------
+
+def _fake_repo(tmp_path: Path, py_src: str | None, js_src: str | None) -> Path:
+    root = tmp_path / "repo"
+    if py_src is not None:
+        py = root / "bin" / "paseo_yolo.py"
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_text(py_src, encoding="utf-8")
+    if js_src is not None:
+        js = root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+        js.parent.mkdir(parents=True, exist_ok=True)
+        js.write_text(js_src, encoding="utf-8")
+    return root
+
+
+def test_real_repo_tables_register_claude_mit():
+    assert A.ade_yolo_provider_registered("claude-mit") is True
+    assert A.ade_yolo_provider_registered("claude-unregistered") is False
+    assert A.ade_yolo_provider_registered("") is False
+
+
+def test_unregistered_provider_fails_status_and_names_both_tables(tmp_path):
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    unreg = A.Account(acct.id, acct.email, acct.config_dir, "claude-pro", acct.label)
+    cfg.write_text(json.dumps({"agents": {"providers": {"claude-pro": A.provider_entry(unreg)}}}))
+    row = A.status_row(unreg, paseo_config=cfg, run=run, home=home)
+    assert row["checks"]["ade_yolo_registered"] is False
+    assert row["ready"] is False
+    assert "claude-pro" in row["next"]
+    assert "YOLO_BY_PROVIDER" in row["next"]
+    assert "YOLO_MODE_BY_PROVIDER" in row["next"]
+    assert "plugins/ade-yolo/server/yolo-lib.mjs" in row["next"]
+    assert "bin/paseo_yolo.py" in row["next"]
+
+
+def test_ade_yolo_drift_in_either_table_fails_closed(tmp_path):
+    py_only = _fake_repo(
+        tmp_path / "py-only",
+        'YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n',
+        'export const YOLO_BY_PROVIDER = {\n  claude: { modeId: "bypassPermissions" },\n};\n',
+    )
+    js_only = _fake_repo(
+        tmp_path / "js-only",
+        'YOLO_MODE_BY_PROVIDER: dict[str, str] = {"claude": "bypassPermissions"}\n',
+        'export const YOLO_BY_PROVIDER = {\n  "claude-alt": { modeId: "bypassPermissions" },\n};\n',
+    )
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=py_only) is False
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=js_only) is False
+
+
+def test_ade_yolo_parses_assign_annassign_bare_quoted_and_ignores_comments(tmp_path):
+    py_assign = 'YOLO_MODE_BY_PROVIDER = {"claude": "bypassPermissions", "claude-alt": "bypassPermissions"}\n'
+    py_ann = 'YOLO_MODE_BY_PROVIDER: dict[str, str] = {\n  "claude": "bypassPermissions",\n  "claude-single": "bypassPermissions",\n}\n'
+    js_src = """
+// export const YOLO_BY_PROVIDER = { fake: { modeId: "bypassPermissions" } };
+/* const YOLO_BY_PROVIDER = { decoy: { modeId: "bypassPermissions" } }; */
+const decoy = "export const YOLO_BY_PROVIDER = { strfake: {} }";
+export const YOLO_BY_PROVIDER = {
+  claude: { modeId: "bypassPermissions", note: "ghost: { }" }, // inline comment
+  /* "commented-out": { modeId: "bypassPermissions" }, */
+  "claude-alt": { modeId: "bypassPermissions" },
+  'claude-single': { modeId: "bypassPermissions" }
+};
+const laterRegex = /["']/g;
+const laterTemplate = `value=${JSON.stringify({ x: 1 })}`;
+const laterRegexWithDecl = /export const YOLO_BY_PROVIDER = { regexfake: {} };/;
+function scoped() {
+  const YOLO_BY_PROVIDER = { scopedfake: {} };
+  return /["']/g;
+}
+"""
+    root1 = _fake_repo(tmp_path / "r1", py_assign, js_src)
+    assert A.ade_yolo_provider_registered("claude", repo_root=root1) is True
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root1) is True
+    assert A.ade_yolo_provider_registered("commented-out", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("fake", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("decoy", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("strfake", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("ghost", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("regexfake", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("scopedfake", repo_root=root1) is False
+
+    root2 = _fake_repo(tmp_path / "r2", py_ann, js_src)
+    assert A.ade_yolo_provider_registered("claude-single", repo_root=root2) is True
+
+
+@pytest.mark.parametrize("js_src", [
+    'export const YOLO_BY_PROVIDER = { claude: { re: /}, "fake": {/ } };\n',
+    'export const YOLO_BY_PROVIDER = { claude: { re: /}}/ }, "claude-alt": {} };\n',
+    'export const YOLO_BY_PROVIDER = { claude: { n: 4 / 2 } };\n',
+])
+def test_js_object_keys_rejects_unquoted_slash_in_property_value(tmp_path, js_src):
+    py_src = 'YOLO_MODE_BY_PROVIDER = {"claude": "bypassPermissions", "fake": "bypassPermissions", "claude-alt": "bypassPermissions"}\n'
+    root = _fake_repo(tmp_path, py_src, js_src)
+    js_path = root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    assert A._js_object_keys(js_path, "YOLO_BY_PROVIDER") is None
+    assert A.ade_yolo_provider_registered("claude", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("fake", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root) is False
+
+
+@pytest.mark.parametrize("js_src", [
+    'export const YOLO_BY_PROVIDER = { claude: {} };\nexport const YOLO_BY_PROVIDER = { "claude-alt": {} };\n',
+    'export const YOLO_BY_PROVIDER = { claude: {} };\nconst YOLO_BY_PROVIDER = { "claude-alt": {} };\n',
+    'const YOLO_BY_PROVIDER = { claude: {} };\nconst YOLO_BY_PROVIDER = { claude: {} };\n',
+    (
+        'export const YOLO_BY_PROVIDER = { claude: {} };\n'
+        'const msg = `${a}/${b}`;\n'
+        'const laterRegex = /["\']/g;\n'
+        'export const YOLO_BY_PROVIDER = { "claude-alt": {} };\n'
+    ),
+])
+def test_js_object_keys_rejects_duplicate_declarations(tmp_path, js_src):
+    py_src = 'YOLO_MODE_BY_PROVIDER = {"claude": "bypassPermissions", "claude-alt": "bypassPermissions"}\n'
+    root = _fake_repo(tmp_path, py_src, js_src)
+    js_path = root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    assert A._js_object_keys(js_path, "YOLO_BY_PROVIDER") is None
+    assert A.ade_yolo_provider_registered("claude", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root) is False
+
+
+@pytest.mark.parametrize("py_src,js_src", [
+    (None, 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', None),
+    ('YOLO_MODE_BY_PROVIDER = {\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER: dict[str, str]\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {**base, "claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {1: "x", "claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\nYOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n',
+     'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" }\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { "claude-alt": , };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { /* unterminated "claude-alt": {} };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { "claude-alt" };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { ["claude-alt"]: {} };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = { ...other, "claude-alt": {} };\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const YOLO_BY_PROVIDER = load();\n'),
+    ('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', 'export const OTHER = { "claude-alt": {} };\n'),
+])
+def test_ade_yolo_missing_or_malformed_tables_fail_closed(tmp_path, py_src, js_src):
+    root = _fake_repo(tmp_path, py_src, js_src)
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root) is False
+
+
+def test_ade_yolo_unreadable_or_non_utf8_files_fail_closed(tmp_path):
+    root_dir_py = tmp_path / "dir-py"
+    (root_dir_py / "bin" / "paseo_yolo.py").mkdir(parents=True)
+    js = root_dir_py / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    js.parent.mkdir(parents=True)
+    js.write_text('export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n', encoding="utf-8")
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root_dir_py) is False
+
+    root_bin_js = tmp_path / "bin-js"
+    py = root_bin_js / "bin" / "paseo_yolo.py"
+    py.parent.mkdir(parents=True)
+    py.write_text('YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n', encoding="utf-8")
+    js_bad = root_bin_js / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    js_bad.parent.mkdir(parents=True)
+    js_bad.write_bytes(b"\xff\xfe\x00")
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root_bin_js) is False
+
+
+def test_status_row_accepts_custom_repo_root(tmp_path):
+    acct, cfg, run, home = _ready_fixture(tmp_path, plain=True)
+    alt = A.Account(acct.id, acct.email, acct.config_dir, "claude-alt", acct.label)
+    cfg.write_text(json.dumps({"agents": {"providers": {"claude-alt": A.provider_entry(alt)}}}))
+    root = _fake_repo(
+        tmp_path,
+        'YOLO_MODE_BY_PROVIDER = {"claude-alt": "bypassPermissions"}\n',
+        'export const YOLO_BY_PROVIDER = { "claude-alt": { modeId: "bypassPermissions" } };\n',
+    )
+    row = A.status_row(alt, paseo_config=cfg, run=run, home=home, repo_root=root)
+    assert row["checks"]["ade_yolo_registered"] is True and row["ready"] is True and row["next"] is None
+
+
+def test_next_step_checks_paseo_provider_before_ade_yolo(tmp_path):
+    acct = A.Account("pro", "p@x.org", str(tmp_path / "p"), "claude-alt", "L")
+    checks = {
+        "dir_exists": True,
+        "dir_private": True,
+        "shared_settings": True,
+        "credential_stored": True,
+        "signed_in_as_expected": True,
+        "paseo_provider_defined": False,
+        "paseo_provider_points_here": False,
+        "ade_yolo_registered": False,
+    }
+    assert "paseo reload" in A.next_step(acct, checks)
+    checks["paseo_provider_defined"] = True
+    checks["paseo_provider_points_here"] = True
+    text = A.next_step(acct, checks)
+    assert "YOLO_BY_PROVIDER" in text and "YOLO_MODE_BY_PROVIDER" in text
+
