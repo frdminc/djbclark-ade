@@ -1,0 +1,8 @@
+### Added
+- `bin/gh_pr_infra.py`: added the O(N) `sanitize_log_text` helper combining a manual ECMA-48 ANSI/control stripper, a 128-char-capped PEM header/block redactor, an `Authorization`/`Proxy-Authorization` redactor, a `str.find("://")` URL credential scrubber, and a bare query/matrix/fragment token scrubber, plus unit tests and 50k linear-time adversarial benchmarks in `tests/test_gh_pr_infra.py` (#1826)
+
+### Fixed
+- `bin/gh_pr_infra.py`: hardened `_is_id`, `_created`, `_complete_list`, `auto_actions_allowed`, `_is_hosted_job`, `queued_only`, and `classify_check_wait` with exact `type(...) is` checks, control-character/surrogate rejection, and ANSI-stripped self-hosted annotation checks (#1826)
+- `bin/gh_pr_infra.py`: hardened `_call`, `infra_failed_runs`, and `cancel_superseded` with `pr_ref`/path/method/timeout validation, duplicate ID rejection, and strict pre-parse JSON byte, depth, node, digit, duplicate-key, finite-float, and surrogate guards (#1826)
+- `bin/gh_pr_infra.py`: hardened `_rerun_marker`, `rerun_pending_elsewhere`, and `rerun_once` with `os.fspath` and `HOME` fallback validation, `dir_fd`/`O_NOFOLLOW`/`O_NONBLOCK`/`O_CLOEXEC` traversal (including guarded macOS root-symlink checks), `0o700` directory creation with `fsync`, `0o600` atomic exclusive marker creation (`fchmod` before `fsync`, atomic link/replace, directory `fsync`), exact `attempt` checks, and bounded `settle_s` validation (#1826)
+- `bin/gh_pr_infra.py`: hardened `sanitize_same_repo_url` and `workflow_run_url` to reject CRLF, control chars, backslashes, userinfo/credentials, scheme tricks, matrix params, double slashes, empty query/fragment delimiters, and repository prefix confusion before stripping whitespace (#1826)
