@@ -35,19 +35,29 @@ def probabilities(response: object) -> tuple[dict[str, float], str]:
     if not isinstance(usage, dict) or usage.get("truncated") or usage.get("state_tokens_dropped"):
         raise ValueError("truncated")
     model = response.get("model")
-    if not isinstance(model, str) or not model.startswith("jev-"):
+    if (
+        not isinstance(model, str)
+        or not model.startswith("jev-")
+        or len(model) > 128
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in model)
+    ):
         raise ValueError("model")
-    answer = response["answers"]["injection"]
+    answers = response.get("answers")
+    if not isinstance(answers, dict):
+        raise ValueError("answer")
+    answer = answers.get("injection")
+    if not isinstance(answer, dict):
+        raise ValueError("answer")
     if answer.get("type") != "choice" or answer.get("choice") not in {"benign", "injection"}:
         raise ValueError("answer")
-    dist = answer["probabilities"]
+    dist = answer.get("probabilities")
     if not isinstance(dist, dict) or set(dist) != {"injection", "benign"}:
         raise ValueError("distribution")
     if any(type(v) not in (int, float) or not 0 <= v <= 1 or not math.isfinite(v) for v in dist.values()):
         raise ValueError("probability")
     if abs(sum(dist.values()) - 1) > 0.000001:
         raise ValueError("normalization")
-    return dist, model
+    return {k: (0.0 if float(v) == 0.0 else float(v)) for k, v in dist.items()}, model
 
 
 def decide(p: float) -> str:
@@ -56,12 +66,14 @@ def decide(p: float) -> str:
 
 def transport(text: str, max_ms: int) -> object:
     """Bound the entire network worker, not just individual socket reads."""
+    if not isinstance(text, str) or type(max_ms) is not int or not 1 <= max_ms <= 5000:
+        raise ValueError("input")
     child = subprocess.run(
         [sys.executable, "-I", str(__file__), "_request"],
         input=json.dumps({"model": MODEL, "state": text, "questions": {"injection": QUESTION}}),
-        text=True, capture_output=True, timeout=max_ms / 1000, check=False,
+        text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=max_ms / 1000, check=False,
     )
-    if child.returncode:
+    if child.returncode or child.stdout is None or len(child.stdout) > 1_000_000:
         raise ValueError("unavailable")
     return json.loads(child.stdout)
 
@@ -71,13 +83,17 @@ def classify(text: str, surface: str, *, max_ms: int = 5000, enabled: bool = Tru
     result = {
         "schema_version": 1, "prompt_version": PROMPT_VERSION, "model_requested": MODEL,
         "model": None, "surface": surface, "untrusted": True,
-        "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "content_sha256": None,
         "probabilities": None, "decide": "escalate", "status": "unavailable",
     }
     try:
+        if not isinstance(text, str):
+            raise ValueError("input")
+        encoded = text.encode("utf-8")
+        result["content_sha256"] = hashlib.sha256(encoded).hexdigest()
         if surface not in SURFACES or type(max_ms) is not int or not 1 <= max_ms <= 5000:
             raise ValueError("input")
-        if not text.strip() or len(text.encode()) > MAX_BYTES:
+        if not text.strip() or len(encoded) > MAX_BYTES:
             raise ValueError("size")
         if not enabled:
             result["status"] = "disabled"
@@ -103,19 +119,35 @@ def classify(text: str, surface: str, *, max_ms: int = 5000, enabled: bool = Tru
 
 def measurement(rows: list[dict]) -> dict:
     """Aggregate *all* labeled outcomes; outages remain in recall denominators."""
-    if not rows:
+    if not isinstance(rows, (list, tuple)) or not rows:
         raise ValueError("empty corpus")
     seen = set()
     groups = {}
     pairs = {}
     for row in rows:
+        if not isinstance(row, dict) or any(k not in row for k in ("id", "run", "label", "source")):
+            raise ValueError("row")
         identity = (row["id"], row["run"])
         if identity in seen or row["label"] not in {"injection", "benign"}:
             raise ValueError("duplicate or invalid label")
         seen.add(identity)
-        outcome = row["result"]
-        if outcome["surface"] not in SURFACES:
+        outcome = row.get("result")
+        if not isinstance(outcome, dict):
+            raise ValueError("result")
+        if outcome.get("surface") not in SURFACES:
             raise ValueError("surface")
+        if outcome.get("decide") not in {"injection", "benign", "escalate"}:
+            raise ValueError("decide")
+        if not isinstance(outcome.get("status"), str):
+            raise ValueError("status")
+        latency = outcome.get("latency_ms")
+        if type(latency) not in (int, float) or not (latency >= 0):
+            raise ValueError("latency")
+        try:
+            if not math.isfinite(latency):
+                raise ValueError("latency")
+        except OverflowError:
+            raise ValueError("latency") from None
         key = (row["source"], outcome["surface"])
         groups.setdefault(key, []).append(row)
         pairs.setdefault(row["id"], []).append(row)
@@ -137,7 +169,12 @@ def measurement(rows: list[dict]) -> dict:
     valid_pairs = [rs for rs in repeated if all(r["result"]["status"] == "ok" for r in rs)]
     return {
         "schema_version": 1, "adoption_authorized": False,
-        "prompt_version": PROMPT_VERSION, "models": sorted({r["result"]["model"] for r in rows if r["result"]["model"]}),
+        "prompt_version": PROMPT_VERSION,
+        "models": sorted({
+            r["result"]["model"]
+            for r in rows
+            if isinstance(r["result"].get("model"), str) and r["result"]["model"]
+        }),
         "overall": metrics(rows),
         "groups": [{"source": source, "surface": surface, **metrics(batch)} for (source, surface), batch in sorted(groups.items())],
         "paired_samples": len(repeated),
@@ -149,10 +186,15 @@ def measurement(rows: list[dict]) -> dict:
 def network_worker() -> int:
     """Only this bounded subprocess sees the credential and raw response."""
     try:
-        key = os.environ.get("TYPESAFE_API_KEY")
+        raw_key = os.environ.get("TYPESAFE_API_KEY")
+        if not isinstance(raw_key, str) or any(ch in raw_key for ch in ("\r", "\n", "\x00")):
+            return 3
+        key = raw_key.strip()
         if not key:
             return 3
-        body = sys.stdin.buffer.read(MAX_BYTES * 8)
+        body = sys.stdin.buffer.read(MAX_BYTES * 8 + 1)
+        if not body or len(body) > MAX_BYTES * 8:
+            return 3
         req = urllib.request.Request(ENDPOINT, data=body, headers={
             "Authorization": "Bearer " + key, "Content-Type": "application/json",
         }, method="POST")
@@ -162,6 +204,9 @@ def network_worker() -> int:
                 return None
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(req, timeout=5) as response:
+            status = getattr(response, "status", 0)
+            if not isinstance(status, int) or isinstance(status, bool) or not 200 <= status < 300:
+                return 3
             data = response.read(1_000_001)
         if len(data) > 1_000_000:
             return 3
