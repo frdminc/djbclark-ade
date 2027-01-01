@@ -33,8 +33,10 @@ counter write (first) and the log append run under one lock, so parallel calls c
 import errno
 import fcntl
 import json
+import math
 import os
 import re
+import secrets
 import stat
 import sys
 import time
@@ -104,15 +106,29 @@ def _count_today(g, now):
         if not line.strip():
             continue
         row = json.loads(line)
-        at = row["at"]
-        if not isinstance(at, (int, float)) or isinstance(at, bool) or at > now.timestamp() + 60:
+        if not isinstance(row, dict):
+            raise ValueError("agent-calls.jsonl has a non-object row")
+        at = row.get("at")
+        if not isinstance(at, (int, float)) or isinstance(at, bool):
             raise ValueError("agent-calls.jsonl has a row without a usable past time")
-        if row.get("decision") == "allowed-judged" and g.ny_date(datetime.fromtimestamp(at, UTC)) == today:
+        try:
+            at_f = float(at)
+        except OverflowError:
+            raise ValueError("agent-calls.jsonl has a row without a usable past time") from None
+        if not math.isfinite(at_f) or at_f > now.timestamp() + 60:
+            raise ValueError("agent-calls.jsonl has a row without a usable past time")
+        try:
+            at_dt = datetime.fromtimestamp(at_f, UTC)
+        except (OverflowError, OSError, ValueError):
+            raise ValueError("agent-calls.jsonl has a row without a usable past time") from None
+        if row.get("decision") == "allowed-judged" and g.ny_date(at_dt) == today:
             logged += 1
     counted = 0
     text = _read_state(DAY_COUNTER)
     if text is not None:
         day = json.loads(text)
+        if not isinstance(day, dict):
+            raise ValueError("agent-calls-day.json is not an object")
         if day.get("day") == today:
             n = day.get("n")
             if type(n) is not int or n < 0:
@@ -145,7 +161,7 @@ def _judged(g, tool_input, now, ctx):
 
 
 def _write_counter(today, n):
-    tmp = DAY_COUNTER.with_name(f".{DAY_COUNTER.name}.{os.getpid()}")
+    tmp = DAY_COUNTER.with_name(f".{DAY_COUNTER.name}.{os.getpid()}.{secrets.token_hex(4)}")
     fd = _open_regular(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
         with os.fdopen(fd, "w") as fh:
@@ -165,14 +181,18 @@ def _take_lock():
     """The state lock, polled without blocking for LOCK_WAIT seconds; raises TimeoutError when another process keeps it."""
     fd = _open_regular(LOCK, os.O_WRONLY | os.O_CREAT)
     deadline = time.monotonic() + LOCK_WAIT
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return fd
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"{LOCK.name} is held by another process") from None
-            time.sleep(0.05)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{LOCK.name} is held by another process") from None
+                time.sleep(0.05)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _ask(agent, model, what, note):
@@ -201,6 +221,7 @@ except Exception:  # noqa: BLE001 - before the call is classified a gate must ne
 
 # From here the call is a frontier call: any error asks (approved sessions still pass), it never allows.
 ctx: dict = {}
+lock_fd = None
 try:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     row = {"at": time.time(), "session": data.get("session_id"), "cwd": data.get("cwd"),
@@ -225,6 +246,12 @@ except Exception as e:  # noqa: BLE001 - the gate's own state is unusable: ask, 
         sys.exit(0)
     _ask(agent, model, what, f" The gate could not use its own state ({type(e).__name__}: {str(e)[:120]}), so it asks.")
     sys.exit(0)
+finally:
+    if lock_fd is not None:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 if approved or allowed:
     sys.exit(0)
 _ask(agent, model, what, (
