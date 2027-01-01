@@ -2397,3 +2397,175 @@ def test_fiefd_tendcf_governance_and_input_reason_cards_are_held(title, descript
     dec = W.decide(req, HOME)
     assert not dec.allow and dec.rule == "gate:fiefd-tendcf", dec
 
+
+# ---------------------------------------------------------------- approval_window_permit input and stdout guards
+
+
+@pytest.mark.parametrize("bad_now", [
+    True,
+    False,
+    "12345",
+    object(),
+    10**400,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+])
+def test_hook_rejects_invalid_now_parameter(tmp_path, bad_now):
+    grant = write_grant(tmp_path)
+    log = tmp_path / "hook" / "p.jsonl"
+    assert HOOK.decision_for(hook_payload(), grant_path=grant, owner_uid=UID, log_path=log, home=HOME, now=bad_now) is None
+    assert not log.exists()
+
+
+def test_hook_fails_closed_on_unserializable_tool_input(tmp_path):
+    grant = write_grant(tmp_path)
+    log = tmp_path / "hook" / "p.jsonl"
+    cyclic = {"command": "git status"}
+    cyclic["self"] = cyclic
+    mixed_keys = {"command": "git status", "meta": {1: "a", "b": 2}}
+    huge_int = {"command": "git status", "n": 10**5000}
+    for bad_input in (cyclic, mixed_keys, huge_int):
+        assert run_hook(hook_payload(tool_input=bad_input), tmp_path, grant) is None
+    assert not log.exists()
+
+
+def test_hook_sanitizes_ids_and_rejects_control_chars_in_cwd(tmp_path, monkeypatch):
+    grant = write_grant(tmp_path)
+    log = tmp_path / "hook" / "p.jsonl"
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+
+    non_str = hook_payload(tool_input={"command": "git status"})
+    non_str["session_id"] = 12345
+    non_str["tool_use_id"] = ["not-a-str"]
+    assert run_hook(non_str, tmp_path, grant) == ALLOW
+
+    dirty = hook_payload(tool_input={"command": "git status"})
+    dirty["session_id"] = "sess\x00\n\r\t\x1b\x7f\x85\x9f\u2028\u2029\ud800-ok"
+    dirty["tool_use_id"] = "call\n\x00\u2028\udfff-ok"
+    assert run_hook(dirty, tmp_path, grant) == ALLOW
+
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    normal_uuid = "11111111-2222-3333-4444-555555555555"
+    clean = hook_payload(tool_input={"command": "git status"})
+    clean["session_id"] = normal_uuid
+    assert run_hook(clean, tmp_path, grant) == ALLOW
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "environ", {**os.environ, "PASEO_AGENT_ID": "agent\x00\n\x80\ud800-ok"})
+        with_env = hook_payload(tool_input={"command": "git status"})
+        with_env["session_id"] = normal_uuid
+        with_env["tool_use_id"] = "toolu_01AbCdEf"
+        assert run_hook(with_env, tmp_path, grant) == ALLOW
+
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    oversized = hook_payload(tool_input={"command": "git status"})
+    oversized["session_id"] = "s" * 500
+    assert run_hook(oversized, tmp_path, grant) == ALLOW
+
+    rows = lines(log)
+    assert rows[0]["agent"] == "" and rows[0]["request"].startswith("sha256-")
+    assert rows[1]["agent"] == "sess-ok" and rows[1]["request"] == "call-ok"
+    assert rows[2]["agent"] == normal_uuid and rows[2]["request"].startswith(normal_uuid + ":sha256-")
+    assert rows[3]["agent"] == "agent-ok" and rows[3]["request"] == "toolu_01AbCdEf"
+    assert len(rows[4]["agent"]) <= 256
+    assert len(rows[4]["request"]) <= 256 and ":sha256-" in rows[4]["request"]
+    assert len(rows[4]["request"].split(":sha256-", 1)[1]) == 12
+
+    seen_details = []
+    real_decide = W.decide
+
+    def spy_decide(req, home=None):
+        seen_details.append(req.detail)
+        return real_decide(req, home)
+
+    monkeypatch.setattr(W, "decide", spy_decide)
+    safe_cwd = HOME + "/src/x"
+    for bad_cwd in (safe_cwd + "\x00tail", safe_cwd + "\ntail"):
+        p = hook_payload(tool_input={"command": "rm -rf *"})
+        p["cwd"] = bad_cwd
+        assert run_hook(p, tmp_path, grant) is None
+    assert seen_details == []
+    p_ok = hook_payload(tool_input={"command": "rm -rf *"})
+    p_ok["cwd"] = safe_cwd
+    assert run_hook(p_ok, tmp_path, grant) == ALLOW
+    assert seen_details == [{"cwd": safe_cwd}]
+
+
+@pytest.mark.parametrize("command", ["rm foo", "rm -rf foo"])
+def test_hook_fails_closed_on_control_chars_in_protected_cwd(tmp_path, monkeypatch, command):
+    grant = write_grant(tmp_path)
+    home_dir = tmp_path / "home"
+    clean_protected = home_dir / ".local" / "state" / "fiefd" / "sub"
+    newline_protected = home_dir / ".local" / "state" / "fiefd" / "sub\ndir"
+    clean_protected.mkdir(parents=True)
+    newline_protected.mkdir(parents=True)
+
+    # Sanity check: a clean protected cwd is held by policy (not allowed).
+    clean_log = tmp_path / "clean" / "p.jsonl"
+    clean_payload = hook_payload(tool_input={"command": command})
+    clean_payload["cwd"] = str(clean_protected)
+    assert HOOK.decision_for(clean_payload, grant_path=grant, owner_uid=UID, log_path=clean_log,
+                             home=str(home_dir), now=NOW) is None
+    assert lines(clean_log)[0]["rule"].startswith("denylist:")
+
+    # Fail closed before calling decide() for control chars (including real POSIX \n dir), C1, line breaks, and surrogates.
+    decide_calls = []
+    real_decide = W.decide
+
+    def spy_decide(req, home=None):
+        decide_calls.append((req.detail, home))
+        return real_decide(req, home)
+
+    monkeypatch.setattr(W, "decide", spy_decide)
+    fail_log = tmp_path / "fail" / "p.jsonl"
+    for bad_cwd in (
+        str(newline_protected),
+        str(clean_protected) + "\x00tail",
+        str(clean_protected) + "\rdir",
+        str(clean_protected) + "\tdir",
+        str(clean_protected) + "\x7fdir",
+        str(clean_protected) + "\x85dir",
+        str(clean_protected) + "\x9bdir",
+        str(clean_protected) + "\u2028dir",
+        str(clean_protected) + "\u2029dir",
+        str(clean_protected) + "\ud800dir",
+        str(clean_protected) + "\udfffdir",
+    ):
+        payload = hook_payload(tool_input={"command": command})
+        payload["cwd"] = bad_cwd
+        assert HOOK.decision_for(payload, grant_path=grant, owner_uid=UID, log_path=fail_log,
+                                 home=str(home_dir), now=NOW) is None
+    assert decide_calls == []
+    assert not fail_log.exists()
+
+
+def test_hook_deduplicates_sys_path_bin_entry(tmp_path, monkeypatch):
+    grant = write_grant(tmp_path)
+    bin_str = str(HOOK.BIN)
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != bin_str])
+    assert run_hook(hook_payload(), tmp_path, grant) == ALLOW
+    assert run_hook(hook_payload(), tmp_path, grant) == ALLOW
+    assert sys.path.count(bin_str) == 1
+
+
+def test_hook_main_handles_broken_pipe_and_bad_stdin(monkeypatch, capsys):
+    io_mod = __import__("io")
+
+    monkeypatch.setattr(HOOK, "decision_for", lambda payload: ALLOW)
+    monkeypatch.setattr(sys, "stdin", io_mod.StringIO("{}"))
+
+    def broken_write(_text):
+        raise BrokenPipeError("closed pipe")
+
+    monkeypatch.setattr(sys.stdout, "write", broken_write)
+    assert HOOK.main() == 0
+
+    closed_in = io_mod.StringIO("{}")
+    closed_in.close()
+    monkeypatch.setattr(sys, "stdin", closed_in)
+    assert HOOK.main() == 0
+
+    r = subprocess.run([sys.executable, str(REPO / "claude/hooks/approval_window_permit.py")],
+                       input=b"\xff\xfe", capture_output=True, timeout=20)
+    assert r.returncode == 0 and r.stdout == b""
