@@ -32,9 +32,11 @@ Aligned with BarnOwl's `goose-helper.py` `_s`/`_f` untrusted-text sanitizer and
 
 from __future__ import annotations
 
+import math
 import re
 import secrets
 import unicodedata
+import urllib.parse
 
 _VARIATION_SELECTORS = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
 _EXTRA_IGNORABLES = frozenset((
@@ -52,19 +54,81 @@ _EXTRA_IGNORABLES = frozenset((
 ))
 _MAX_COMBINING_MARKS = 2
 _MAX_JSON_DEPTH = 16
-_NONCE_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_JSON_NODES = 20_000
+_MAX_INT_BITS = 4096
+_MAX_ROUTE_DECODE_PASSES = 3
+_NONCE_HEX_RE = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
+
+_ANSI_LEADS = frozenset(("\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f"))
+_ESC_STRING_ST_ONLY = frozenset(("P", "X", "^", "_"))
+_C1_STRING_ST_ONLY = frozenset(("\x90", "\x98", "\x9e", "\x9f"))
+_SAFE_SINGLELINE_RE = re.compile(r"\A[ -~]*\Z", re.ASCII)
+_SAFE_MULTILINE_RE = re.compile(r"\A[ -~\t\n]*\Z", re.ASCII)
 
 _CONTENT_ROUTE_RE = re.compile(
-    r"^/v\d+/(?:scrape|search(?:/developer)?|map|crawl(?:/[^/]+)?|batch/scrape(?:/[^/]+)?|extract(?:/[^/]+)?)$"
+    r"\A/v[0-9]+/(?:scrape|search(?:/developer)?|map|crawl(?:/[^/]+)?|batch/scrape(?:/[^/]+)?|extract(?:/[^/]+)?)\Z",
+    re.ASCII,
 )
+_EXTRACT_ROUTE_RE = re.compile(r"\A/v[0-9]+/extract(?:/[^/]+)?\Z", re.ASCII)
+
+
+def _has_control_chars(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or 0x7F <= cp <= 0x9F:
+            return True
+    return False
+
+
+def _normalize_route_path(path: object) -> str | None:
+    """Validate and canonicalize a Firecrawl request route, or return None if invalid."""
+    if type(path) is not str or not path.startswith("/"):
+        return None
+    if _has_control_chars(path):
+        return None
+    raw = path.split("?", 1)[0].split("#", 1)[0]
+    decoded = raw
+    for _ in range(_MAX_ROUTE_DECODE_PASSES):
+        try:
+            nxt = urllib.parse.unquote(decoded, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if nxt == decoded:
+            break
+        decoded = nxt
+    else:
+        try:
+            if urllib.parse.unquote(decoded, errors="strict") != decoded:
+                return None
+        except UnicodeDecodeError:
+            return None
+    if _has_control_chars(decoded) or "\\" in decoded:
+        return None
+    decoded = decoded.split("?", 1)[0].split("#", 1)[0]
+    segs: list[str] = []
+    for seg in decoded.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if segs:
+                segs.pop()
+            continue
+        segs.append(seg)
+    return "/" + "/".join(segs).lower()
+
+
+def _is_normalized_content_route(route: str) -> bool:
+    if route in ("/scrape", "/search", "/search/developer", "/map"):
+        return True
+    return bool(_CONTENT_ROUTE_RE.fullmatch(route))
 
 
 def is_content_route(path: str) -> bool:
     """True when `path` is a Firecrawl route that can return untrusted web/document content."""
-    route = path.split("?", 1)[0].rstrip("/").lower()
-    if route in ("/scrape", "/search", "/search/developer", "/map"):
-        return True
-    return bool(_CONTENT_ROUTE_RE.match(route))
+    route = _normalize_route_path(path)
+    if route is None:
+        return False
+    return _is_normalized_content_route(route)
 
 
 def _is_variation_selector(cp: int) -> bool:
@@ -74,18 +138,88 @@ def _is_variation_selector(cp: int) -> bool:
     return False
 
 
+def _consume_csi(text: str, pos: int) -> int:
+    """Return index immediately after a 7-bit or C1 CSI sequence body starting at `pos`."""
+    n = len(text)
+    j = pos
+    while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+        j += 1
+    while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+        j += 1
+    if j < n:
+        cp = ord(text[j])
+        if 0x40 <= cp <= 0x7E or cp in (0x18, 0x1A):
+            return j + 1
+    return j
+
+
+def _consume_string_seq(text: str, pos: int, *, allow_bel: bool) -> int:
+    """Return index immediately after a 7-bit or C1 OSC/DCS/SOS/PM/APC string (multiline, strict O(N))."""
+    n = len(text)
+    j = pos
+    while j < n:
+        ch = text[j]
+        if ch == "\x9c" or ch == "\x18" or ch == "\x1a" or (allow_bel and ch == "\x07"):
+            return j + 1
+        if ch == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+            return j + 2
+        j += 1
+    return n
+
+
+def _consume_ansi_escape(text: str, start: int) -> int:
+    """Return index immediately after an ECMA-48 escape or C1 introducer sequence starting at `start`.
+
+    Uses `0x20..0x2E` for the leading nF intermediate byte so `\\x1b/def` strips only `\\x1b` and keeps `/def`.
+    """
+    n = len(text)
+    lead = text[start]
+    if lead == "\x1b":
+        if start + 1 >= n:
+            return n
+        nxt = text[start + 1]
+        if nxt == "[":
+            return _consume_csi(text, start + 2)
+        if nxt == "]":
+            return _consume_string_seq(text, start + 2, allow_bel=True)
+        if nxt in _ESC_STRING_ST_ONLY:
+            return _consume_string_seq(text, start + 2, allow_bel=False)
+        cp = ord(nxt)
+        if 0x20 <= cp <= 0x2E:
+            j = start + 2
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                return j + 1
+            return j
+        if 0x30 <= cp <= 0x7E:
+            return start + 2
+        return start + 1
+    if lead == "\x9b":
+        return _consume_csi(text, start + 1)
+    if lead == "\x9d":
+        return _consume_string_seq(text, start + 1, allow_bel=True)
+    if lead in _C1_STRING_ST_ONLY:
+        return _consume_string_seq(text, start + 1, allow_bel=False)
+    return start + 1
+
+
 def _clean_unicode_stream(
     text: str,
     *,
     allow_newlines: bool,
     allow_tabs: bool,
 ) -> tuple[str, int]:
-    """Strip invisible/control/smuggling Unicode classes in linear time.
+    """Strip invisible/control/smuggling Unicode classes and ECMA-48 escapes in linear time.
 
     Preserves clean `\\r\\n` when `allow_newlines=True` so benign CRLF replies remain
     byte-for-byte untouched; any bare `\\r` is treated as hostile `Cc` (`\\ufffd`).
     Each contiguous run of hostile/hidden characters is replaced with a single `U+FFFD`.
     """
+    if allow_newlines and allow_tabs and _SAFE_MULTILINE_RE.fullmatch(text):
+        return text, 0
+    if not allow_newlines and not allow_tabs and _SAFE_SINGLELINE_RE.fullmatch(text):
+        return text, 0
     out: list[str] = []
     in_run = False
     marks = 0
@@ -94,6 +228,12 @@ def _clean_unicode_stream(
     i = 0
     while i < n:
         ch = text[i]
+        if " " <= ch <= "~":
+            in_run = False
+            marks = 0
+            out.append(ch)
+            i += 1
+            continue
         # Clean CRLF handling: preserve when multiline, collapse to space when single-line.
         if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
             in_run = False
@@ -103,6 +243,15 @@ def _clean_unicode_stream(
             else:
                 out.append(" ")
             i += 2
+            continue
+
+        if ch in _ANSI_LEADS:
+            end = _consume_ansi_escape(text, i)
+            if not in_run:
+                out.append("\ufffd")
+                stripped_runs += 1
+                in_run = True
+            i = end
             continue
 
         cp = ord(ch)
@@ -171,11 +320,14 @@ def _find_html_comment_end(text: str, after_open: int) -> int:
         idx = text.find("--", pos)
         if idx == -1:
             return -1
-        if idx + 2 < n and text[idx + 2] == ">":
-            return idx + 3
-        if idx + 3 < n and text[idx + 2 : idx + 4] == "!>":
-            return idx + 4
-        pos = idx + 1
+        j = idx + 2
+        while j < n and text[j] == "-":
+            j += 1
+        if j < n and text[j] == ">":
+            return j + 1
+        if j + 1 < n and text[j : j + 2] == "!>":
+            return j + 2
+        pos = j + 1
     return -1
 
 
@@ -261,14 +413,17 @@ def _advance_comment_state(line: str, in_comment: bool) -> bool:
             idx = line.find("--", pos)
             if idx == -1:
                 return True
-            if idx + 2 < n and line[idx + 2] == ">":
+            j = idx + 2
+            while j < n and line[j] == "-":
+                j += 1
+            if j < n and line[j] == ">":
                 in_comment = False
-                pos = idx + 3
-            elif idx + 3 < n and line[idx + 2 : idx + 4] == "!>":
+                pos = j + 1
+            elif j + 1 < n and line[j : j + 2] == "!>":
                 in_comment = False
-                pos = idx + 4
+                pos = j + 2
             else:
-                pos = idx + 1
+                pos = j + 1
         else:
             start = line.find("<!--", pos)
             if start == -1:
@@ -350,6 +505,8 @@ def _strip_html_comments(text: str, *, preserve_fences: bool) -> tuple[str, int]
         fence_buf.clear()
 
     _flush_plain()
+    if total_stripped == 0:
+        return text, 0
     return "".join(out), total_stripped
 
 
@@ -358,12 +515,14 @@ def _sanitize_field_counted(text: object, limit: int = 300) -> tuple[str, int]:
 
     Preserves legitimate scholarly symbols (`x² + ½α`) without destructive NFKC folding.
     """
-    if not isinstance(text, str) or limit <= 0:
+    if type(text) is not str or type(limit) is not int or limit <= 0:
         return "", 0
-    bounded = text[: limit * 4]
+    n = len(text)
+    bounded = text if limit > n // 4 else text[: limit * 4]
+    eff_limit = n if limit > n else limit
     u_clean, n_u = _clean_unicode_stream(bounded, allow_newlines=False, allow_tabs=False)
     c_clean, n_c = _strip_html_comments(u_clean, preserve_fences=False)
-    collapsed = " ".join(c_clean.split())[:limit]
+    collapsed = " ".join(c_clean.split())[:eff_limit]
     events = n_u + n_c
     if events == 0 and collapsed != text:
         # Newline / multi-space / over-limit normalization in metadata
@@ -384,8 +543,10 @@ def sanitize_markdown(text: str) -> tuple[str, int]:
     Runs Unicode smuggling filter FIRST, then strips HTML comments outside verified closed fences.
     Returns `(cleaned_text, stripped_events_count)`.
     """
-    if not isinstance(text, str) or not text:
-        return ("" if not isinstance(text, str) else text), 0
+    if type(text) is not str:
+        return "", 0
+    if not text:
+        return text, 0
     u_clean, n_unicode = _clean_unicode_stream(text, allow_newlines=True, allow_tabs=True)
     c_clean, n_comments = _strip_html_comments(u_clean, preserve_fences=True)
     return c_clean, n_unicode + n_comments
@@ -393,8 +554,10 @@ def sanitize_markdown(text: str) -> tuple[str, int]:
 
 def sanitize_html(text: str) -> tuple[str, int]:
     """Sanitize HTML / rawHtml fields (Unicode smuggling + all HTML comments)."""
-    if not isinstance(text, str) or not text:
-        return ("" if not isinstance(text, str) else text), 0
+    if type(text) is not str:
+        return "", 0
+    if not text:
+        return text, 0
     u_clean, n_unicode = _clean_unicode_stream(text, allow_newlines=True, allow_tabs=True)
     c_clean, n_comments = _strip_html_comments(u_clean, preserve_fences=False)
     return c_clean, n_unicode + n_comments
@@ -410,61 +573,213 @@ def _sanitize_json_key(key: str) -> tuple[str, int]:
     return c_clean, events
 
 
-def _insert_unique_key(target: dict, sk: str, val: object) -> tuple[str, bool]:
-    """Insert `sk` into `target`, disambiguating collisions rather than silently overwriting."""
-    if sk not in target:
+def _is_safe_dict_key(key: object) -> bool:
+    t = type(key)
+    if t is str or t is bool or key is None:
+        return True
+    if t is int:
+        return key.bit_length() <= _MAX_INT_BITS
+    if t is float:
+        return math.isfinite(key)
+    return False
+
+
+def _sanitize_dict_key(key: object, *, max_len: int | None = None) -> tuple[object, int, bool]:
+    """Return `(safe_key, events, key_changed)` using exact primitive type checks."""
+    t = type(key)
+    if t is str:
+        if max_len is None:
+            ck, nk = _sanitize_json_key(key)
+        else:
+            ck, nk = _sanitize_field_counted(key, limit=max_len)
+        diff = ck != key
+        return ck, (max(nk, 1) if diff else nk), (nk > 0 or diff)
+    if key is None or t is bool:
+        return key, 0, False
+    if t is int:
+        if key.bit_length() > _MAX_INT_BITS:
+            return "[redacted:invalid-key]", 1, True
+        return key, 0, False
+    if t is float:
+        if not math.isfinite(key):
+            return "[redacted:invalid-key]", 1, True
+        return key, 0, False
+    return "[redacted:invalid-key]", 1, True
+
+
+def _insert_unique_key(
+    target: dict,
+    sk: object,
+    val: object,
+    dup_cursors: dict[tuple[type, object], int] | None = None,
+) -> tuple[object, bool]:
+    """Insert `sk` into `target`, disambiguating collisions rather than silently overwriting.
+
+    Runs in O(1) amortized time per key when `dup_cursors` is supplied, and O(log N) via
+    galloping + binary search on standalone calls without a cursor map.
+    """
+    forced_invalid = False
+    if not _is_safe_dict_key(sk):
+        sk = "[redacted:invalid-key]"
+        forced_invalid = True
+    try:
+        present = sk in target
+    except TypeError:
+        sk = "[redacted:invalid-key]"
+        forced_invalid = True
+        present = sk in target
+    if not present:
         target[sk] = val
-        return sk, False
-    i = 2
-    while f"{sk}#dup{i}" in target:
-        i += 1
-    unique_k = f"{sk}#dup{i}"
+        return sk, forced_invalid
+    base = sk if type(sk) is str else repr(sk)
+    if dup_cursors is not None:
+        ckey = (type(sk), sk)
+        i = dup_cursors.get(ckey, 2)
+        while f"{base}#dup{i}" in target:
+            i += 1
+        dup_cursors[ckey] = i + 1
+        unique_k = f"{base}#dup{i}"
+        target[unique_k] = val
+        return unique_k, True
+    for i in (2, 3):
+        cand = f"{base}#dup{i}"
+        if cand not in target:
+            target[cand] = val
+            return cand, True
+    lo = 3
+    step = 2
+    while f"{base}#dup{lo + step}" in target:
+        lo += step
+        step *= 2
+    hi = lo + step
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if f"{base}#dup{mid}" in target:
+            lo = mid
+        else:
+            hi = mid
+    unique_k = f"{base}#dup{hi}"
     target[unique_k] = val
     return unique_k, True
 
 
-def sanitize_json_value(val: object, depth: int = 0) -> tuple[object, int]:
-    """Recursively sanitize all strings in a JSON-like value, failing closed past _MAX_JSON_DEPTH."""
-    if isinstance(val, str):
-        return sanitize_markdown(val)
-    if depth >= _MAX_JSON_DEPTH:
-        if isinstance(val, (list, dict)):
-            return "[redacted:max-depth]", 1
+def _sanitize_json_value(
+    val: object,
+    depth: int,
+    active: set[int],
+    budget: list[int],
+    _str_sanitizer=None,
+) -> tuple[object, int]:
+    t = type(val)
+    if t is str:
+        return sanitize_markdown(val) if _str_sanitizer is None else _str_sanitizer(val)
+    if val is None or t is bool:
         return val, 0
-    if isinstance(val, list):
-        total = 0
-        changed = False
-        out_list = []
-        for item in val:
-            s_item, n = sanitize_json_value(item, depth + 1)
-            total += n
-            if n or s_item is not item:
-                changed = True
-            out_list.append(s_item)
-        return (out_list if changed else val), total
-    if isinstance(val, dict):
-        total = 0
-        changed = False
-        out_dict: dict = {}
-        for k, v in val.items():
-            sk, nk = _sanitize_json_key(k) if isinstance(k, str) else (k, 0)
-            sv, nv = sanitize_json_value(v, depth + 1)
-            _, collided = _insert_unique_key(out_dict, sk, sv)
-            total += nk + nv + (1 if collided else 0)
-            if nk or nv or collided or sk != k or sv is not v:
-                changed = True
-        return (out_dict if changed else val), total
-    return val, 0
+    if t is int:
+        if val.bit_length() > _MAX_INT_BITS:
+            return "[redacted:int-limit]", 1
+        return val, 0
+    if t is float:
+        if not math.isfinite(val):
+            return None, 1
+        return val, 0
+    if t is list:
+        oid = id(val)
+        if oid in active:
+            return "[redacted:cycle]", 1
+        if type(depth) is not int or depth < 0 or depth >= _MAX_JSON_DEPTH:
+            return "[redacted:max-depth]", 1
+        if budget[0] >= _MAX_JSON_NODES:
+            return "[redacted:max-nodes]", 1
+        budget[0] += 1
+        active.add(oid)
+        try:
+            total = 0
+            changed = False
+            out_list: list[object] = []
+            for item in val:
+                if budget[0] >= _MAX_JSON_NODES:
+                    out_list.append("[redacted:max-nodes]")
+                    total += 1
+                    changed = True
+                    break
+                it = type(item)
+                if it is not list and it is not dict:
+                    budget[0] += 1
+                s_item, n = _sanitize_json_value(item, depth + 1, active, budget, _str_sanitizer)
+                total += n
+                if n or s_item is not item:
+                    changed = True
+                out_list.append(s_item)
+            return (out_list if changed else val), total
+        except RecursionError:
+            return "[redacted:max-depth]", 1
+        finally:
+            active.discard(oid)
+    if t is dict:
+        oid = id(val)
+        if oid in active:
+            return "[redacted:cycle]", 1
+        if type(depth) is not int or depth < 0 or depth >= _MAX_JSON_DEPTH:
+            return "[redacted:max-depth]", 1
+        if budget[0] >= _MAX_JSON_NODES:
+            return "[redacted:max-nodes]", 1
+        budget[0] += 1
+        active.add(oid)
+        try:
+            total = 0
+            changed = False
+            out_dict: dict[object, object] = {}
+            dup_cursors: dict[tuple[type, object], int] = {}
+            for k, v in val.items():
+                if budget[0] >= _MAX_JSON_NODES:
+                    _insert_unique_key(out_dict, "_truncated", "[redacted:max-nodes]", dup_cursors)
+                    total += 1
+                    changed = True
+                    break
+                vt = type(v)
+                if vt is not list and vt is not dict:
+                    budget[0] += 1
+                sk, nk, k_changed = _sanitize_dict_key(k)
+                sv, nv = _sanitize_json_value(v, depth + 1, active, budget, _str_sanitizer)
+                _, collided = _insert_unique_key(out_dict, sk, sv, dup_cursors)
+                total += nk + nv + (1 if collided else 0)
+                if nk or nv or collided or k_changed or sv is not v:
+                    changed = True
+            return (out_dict if changed else val), total
+        except RecursionError:
+            return "[redacted:max-depth]", 1
+        finally:
+            active.discard(oid)
+    return "[redacted:invalid-type]", 1
+
+
+def sanitize_json_value(val: object, depth: int = 0) -> tuple[object, int]:
+    """Recursively sanitize all strings in a JSON-like value, failing closed on depth/cycles/node-budget/non-JSON types."""
+    return _sanitize_json_value(val, depth, set(), [0])
 
 
 def spotlight_untrusted(text: str, nonce: str | None = None) -> tuple[str, str]:
     """Wrap untrusted page text in per-call 128-bit random-nonce delimiters."""
-    tok = nonce if (isinstance(nonce, str) and _NONCE_HEX_RE.fullmatch(nonce)) else secrets.token_hex(16)
-    return f"<<<UNTRUSTED_WEB_DATA_{tok}>>>\n{text}\n<<<END_UNTRUSTED_WEB_DATA_{tok}>>>", tok
+    safe_text = text if type(text) is str else ""
+    if (
+        type(nonce) is str
+        and len(nonce) == 32
+        and _NONCE_HEX_RE.fullmatch(nonce)
+        and f"UNTRUSTED_WEB_DATA_{nonce}" not in safe_text
+    ):
+        tok = nonce
+    else:
+        tok = secrets.token_hex(16)
+        while f"UNTRUSTED_WEB_DATA_{tok}" in safe_text:
+            tok = secrets.token_hex(16)
+    return f"<<<UNTRUSTED_WEB_DATA_{tok}>>>\n{safe_text}\n<<<END_UNTRUSTED_WEB_DATA_{tok}>>>", tok
 
 
 def _meta_field_limit(key: object) -> int:
-    kl = str(key).lower()
+    if type(key) is not str:
+        return 500
+    kl = key.lower()
     if kl in ("url", "sourceurl", "ogurl", "ogimage", "canonical") or kl.endswith(("url", "image")):
         return 2048
     if kl.endswith("description"):
@@ -472,151 +787,481 @@ def _meta_field_limit(key: object) -> int:
     return 500
 
 
-def _sanitize_meta_list(items: list, depth: int) -> tuple[bool, int]:
+def _sanitize_meta_list(
+    items: list,
+    depth: int,
+    active: set[int] | None = None,
+    budget: list[int] | None = None,
+) -> tuple[bool, int]:
+    if type(items) is not list:
+        return False, 0
+    if type(depth) is not int or depth < 0 or depth >= _MAX_JSON_DEPTH:
+        items[:] = ["[redacted:max-depth]"]
+        return True, 1
+    if active is None:
+        active = set()
+    if budget is None:
+        budget = [0]
+    oid = id(items)
+    if oid in active:
+        return True, 1
+    if budget[0] >= _MAX_JSON_NODES:
+        items[:] = ["[redacted:max-nodes]"]
+        return True, 1
+    budget[0] += 1
+    active.add(oid)
     mutated = False
     stripped = 0
-    for idx, item in enumerate(items):
-        if isinstance(item, str):
-            cleaned, n = _sanitize_field_counted(item, limit=500)
-            changed = cleaned != item
-            if n or changed:
-                items[idx] = cleaned
-                stripped += max(n, 1) if changed else n
-                mutated = True
-        elif isinstance(item, (dict, list)):
-            if depth + 1 >= _MAX_JSON_DEPTH:
-                items[idx] = "[redacted:max-depth]"
+    try:
+        for idx, item in enumerate(items):
+            if budget[0] >= _MAX_JSON_NODES:
+                items[idx:] = ["[redacted:max-nodes]"]
                 stripped += 1
                 mutated = True
-            elif isinstance(item, dict):
-                sub_mut, sub_n = _sanitize_metadata_dict(item, depth + 1)
-                if sub_mut:
+                break
+            it = type(item)
+            if it is str:
+                budget[0] += 1
+                cleaned, n = _sanitize_field_counted(item, limit=500)
+                changed = cleaned != item
+                if n or changed:
+                    items[idx] = cleaned
+                    stripped += max(n, 1) if changed else n
                     mutated = True
-                stripped += sub_n
+            elif item is None or it is bool:
+                budget[0] += 1
+            elif it is int:
+                budget[0] += 1
+                if item.bit_length() > _MAX_INT_BITS:
+                    items[idx] = "[redacted:int-limit]"
+                    stripped += 1
+                    mutated = True
+            elif it is float:
+                budget[0] += 1
+                if not math.isfinite(item):
+                    items[idx] = None
+                    stripped += 1
+                    mutated = True
+            elif it is dict or it is list:
+                if id(item) in active:
+                    items[idx] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif depth + 1 >= _MAX_JSON_DEPTH:
+                    items[idx] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif it is dict:
+                    sub_mut, sub_n = _sanitize_metadata_dict(item, depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+                else:
+                    sub_mut, sub_n = _sanitize_meta_list(item, depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
             else:
-                sub_mut, sub_n = _sanitize_meta_list(item, depth + 1)
-                if sub_mut:
-                    mutated = True
-                stripped += sub_n
-    return mutated, stripped
+                budget[0] += 1
+                items[idx] = "[redacted:invalid-type]"
+                stripped += 1
+                mutated = True
+        return mutated, stripped
+    except RecursionError:
+        items[:] = ["[redacted:max-depth]"]
+        return True, stripped + 1
+    finally:
+        active.discard(oid)
 
 
-def _sanitize_metadata_dict(meta: dict, depth: int = 0) -> tuple[bool, int]:
+def _sanitize_metadata_dict(
+    meta: dict,
+    depth: int = 0,
+    active: set[int] | None = None,
+    budget: list[int] | None = None,
+) -> tuple[bool, int]:
+    if type(meta) is not dict:
+        return False, 0
+    if type(depth) is not int or depth < 0 or depth >= _MAX_JSON_DEPTH:
+        meta.clear()
+        meta["_truncated"] = "[redacted:max-depth]"
+        return True, 1
+    if active is None:
+        active = set()
+    if budget is None:
+        budget = [0]
+    oid = id(meta)
+    if oid in active:
+        return True, 1
+    if budget[0] >= _MAX_JSON_NODES:
+        meta.clear()
+        meta["_truncated"] = "[redacted:max-nodes]"
+        return True, 1
+    budget[0] += 1
+    active.add(oid)
     mutated = False
     stripped = 0
-    rebuilt: dict = {}
+    rebuilt: dict[object, object] = {}
+    dup_cursors: dict[tuple[type, object], int] = {}
     key_changed = False
-    for key, val in list(meta.items()):
-        skey = key
-        if isinstance(key, str):
-            ck, nk = _sanitize_field_counted(key, limit=200)
-            k_diff = ck != key
-            if nk or k_diff:
-                skey = ck
-                stripped += max(nk, 1) if k_diff else nk
+    try:
+        for key, val in list(meta.items()):
+            if budget[0] >= _MAX_JSON_NODES:
+                _insert_unique_key(rebuilt, "_truncated", "[redacted:max-nodes]", dup_cursors)
+                stripped += 1
                 mutated = True
                 key_changed = True
-        lim = _meta_field_limit(skey)
-        if isinstance(val, str):
-            cleaned, n = _sanitize_field_counted(val, limit=lim)
-            v_diff = cleaned != val
-            if n or v_diff:
-                val = cleaned
-                stripped += max(n, 1) if v_diff else n
+                break
+            skey, nk, k_diff = _sanitize_dict_key(key, max_len=200)
+            if nk or k_diff:
+                stripped += nk
                 mutated = True
-        elif isinstance(val, (list, dict)):
-            if depth + 1 >= _MAX_JSON_DEPTH:
-                val = "[redacted:max-depth]"
+                key_changed = True
+            lim = _meta_field_limit(skey)
+            vt = type(val)
+            if vt is str:
+                budget[0] += 1
+                cleaned, n = _sanitize_field_counted(val, limit=lim)
+                v_diff = cleaned != val
+                if n or v_diff:
+                    val = cleaned
+                    stripped += max(n, 1) if v_diff else n
+                    mutated = True
+            elif val is None or vt is bool:
+                budget[0] += 1
+            elif vt is int:
+                budget[0] += 1
+                if val.bit_length() > _MAX_INT_BITS:
+                    val = "[redacted:int-limit]"
+                    stripped += 1
+                    mutated = True
+            elif vt is float:
+                budget[0] += 1
+                if not math.isfinite(val):
+                    val = None
+                    stripped += 1
+                    mutated = True
+            elif vt is list or vt is dict:
+                if id(val) in active:
+                    val = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif depth + 1 >= _MAX_JSON_DEPTH:
+                    val = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif vt is list:
+                    sub_mut, sub_n = _sanitize_meta_list(val, depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+                else:
+                    sub_mut, sub_n = _sanitize_metadata_dict(val, depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+            else:
+                budget[0] += 1
+                val = "[redacted:invalid-type]"
                 stripped += 1
                 mutated = True
-            elif isinstance(val, list):
-                sub_mut, sub_n = _sanitize_meta_list(val, depth + 1)
-                if sub_mut:
-                    mutated = True
-                stripped += sub_n
-            else:
-                sub_mut, sub_n = _sanitize_metadata_dict(val, depth + 1)
-                if sub_mut:
-                    mutated = True
-                stripped += sub_n
-        _, collided = _insert_unique_key(rebuilt, skey, val)
-        if collided:
-            stripped += 1
-            mutated = True
-            key_changed = True
-    if key_changed or mutated:
+            _, collided = _insert_unique_key(rebuilt, skey, val, dup_cursors)
+            if collided:
+                stripped += 1
+                mutated = True
+                key_changed = True
+        if key_changed or mutated:
+            meta.clear()
+            meta.update(rebuilt)
+        return mutated, stripped
+    except RecursionError:
         meta.clear()
-        meta.update(rebuilt)
-    return mutated, stripped
+        meta["_truncated"] = "[redacted:max-depth]"
+        return True, stripped + 1
+    finally:
+        active.discard(oid)
 
 
-def _sanitize_doc_object(data: dict) -> tuple[bool, int]:
+_DOC_MARKDOWN_KEYS = ("markdown", "answer", "summary", "snippet", "content", "body")
+_DOC_HTML_KEYS = ("html", "rawHtml")
+_DOC_FIELD_LIMITS = (("title", 300), ("description", 1000), ("url", 2048), ("author", 500), ("repo", 500))
+_DOC_HANDLED_KEYS = frozenset(
+    (*_DOC_MARKDOWN_KEYS, *_DOC_HTML_KEYS, *(k for k, _ in _DOC_FIELD_LIMITS), "links", "images", "metadata", "json", "extract")
+)
+
+
+def _sanitize_doc_scalar(val: object) -> tuple[bool, object, int]:
+    """Validate non-str scalar values (int/float/bool/None/invalid) in document fields."""
+    vt = type(val)
+    if val is None or vt is bool:
+        return False, val, 0
+    if vt is int:
+        if val.bit_length() > _MAX_INT_BITS:
+            return True, "[redacted:int-limit]", 1
+        return False, val, 0
+    if vt is float:
+        if not math.isfinite(val):
+            return True, None, 1
+        return False, val, 0
+    return True, "[redacted:invalid-type]", 1
+
+
+def _sanitize_doc_object(
+    data: dict,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+    _budget: list[int] | None = None,
+) -> tuple[bool, int]:
     """Sanitize a Firecrawl document object (scrape / crawl item / batch-scrape item / search item)."""
+    if type(data) is not dict:
+        return False, 0
+    if type(_depth) is not int or _depth < 0 or _depth >= _MAX_JSON_DEPTH:
+        return False, 0
+    active = set() if _active is None else _active
+    budget = [0] if _budget is None else _budget
+    oid = id(data)
+    if oid in active:
+        return False, 0
+    if budget[0] >= _MAX_JSON_NODES:
+        return False, 0
+    budget[0] += 1
+    active.add(oid)
     stripped = 0
     mutated = False
-    for key in ("markdown", "answer", "summary", "snippet", "content", "body"):
-        val = data.get(key)
-        if isinstance(val, str):
-            cleaned, n = sanitize_markdown(val)
-            if n or cleaned != val:
-                data[key] = cleaned
-                stripped += max(n, 1) if cleaned != val else n
-                mutated = True
-    for key in ("html", "rawHtml"):
-        val = data.get(key)
-        if isinstance(val, str):
-            cleaned, n = sanitize_html(val)
-            if n or cleaned != val:
-                data[key] = cleaned
-                stripped += max(n, 1) if cleaned != val else n
-                mutated = True
-    for key, lim in (("title", 300), ("description", 1000), ("url", 2048), ("author", 500), ("repo", 500)):
-        val = data.get(key)
-        if isinstance(val, str):
-            cleaned, n = _sanitize_field_counted(val, limit=lim)
-            if n or cleaned != val:
-                data[key] = cleaned
-                stripped += max(n, 1) if cleaned != val else n
-                mutated = True
-    for list_key in ("links", "images"):
-        items = data.get(list_key)
-        if isinstance(items, list):
-            l_mut, l_n = _sanitize_doc_list(items)
-            if l_mut:
-                mutated = True
-            stripped += l_n
-    for json_key in ("json", "extract"):
-        if json_key in data and data[json_key] is not None:
-            cleaned_j, n_j = sanitize_json_value(data[json_key])
-            if n_j or cleaned_j is not data[json_key]:
-                data[json_key] = cleaned_j
-                stripped += max(n_j, 1) if cleaned_j is not data[json_key] else n_j
-                mutated = True
-    meta = data.get("metadata")
-    if isinstance(meta, dict):
-        m_mut, m_n = _sanitize_metadata_dict(meta)
-        if m_mut:
-            mutated = True
-        stripped += m_n
-    return mutated, stripped
+    try:
+        for key in _DOC_MARKDOWN_KEYS:
+            if key not in data:
+                continue
+            val = data[key]
+            vt = type(val)
+            if vt is str:
+                cleaned, n = sanitize_markdown(val)
+                if n or cleaned != val:
+                    data[key] = cleaned
+                    stripped += max(n, 1) if cleaned != val else n
+                    mutated = True
+            elif vt is list or vt is dict:
+                cleaned_v, n_v = _sanitize_json_value(val, _depth + 1, active, budget)
+                if n_v or cleaned_v is not val:
+                    data[key] = cleaned_v
+                    stripped += max(n_v, 1) if cleaned_v is not val else n_v
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
+        for key in _DOC_HTML_KEYS:
+            if key not in data:
+                continue
+            val = data[key]
+            vt = type(val)
+            if vt is str:
+                cleaned, n = sanitize_html(val)
+                if n or cleaned != val:
+                    data[key] = cleaned
+                    stripped += max(n, 1) if cleaned != val else n
+                    mutated = True
+            elif vt is list or vt is dict:
+                cleaned_v, n_v = _sanitize_json_value(val, _depth + 1, active, budget, sanitize_html)
+                if n_v or cleaned_v is not val:
+                    data[key] = cleaned_v
+                    stripped += max(n_v, 1) if cleaned_v is not val else n_v
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
+        for key, lim in _DOC_FIELD_LIMITS:
+            if key not in data:
+                continue
+            val = data[key]
+            vt = type(val)
+            if vt is str:
+                cleaned, n = _sanitize_field_counted(val, limit=lim)
+                if n or cleaned != val:
+                    data[key] = cleaned
+                    stripped += max(n, 1) if cleaned != val else n
+                    mutated = True
+            elif vt is dict or vt is list:
+                if id(val) in active:
+                    data[key] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    data[key] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif vt is dict:
+                    sub_mut, sub_n = _sanitize_metadata_dict(val, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+                else:
+                    sub_mut, sub_n = _sanitize_meta_list(val, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
+        for list_key in ("links", "images"):
+            items = data.get(list_key)
+            if type(items) is list:
+                if id(items) in active:
+                    data[list_key] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                else:
+                    l_mut, l_n = _sanitize_doc_list(items, _depth + 1, active, budget)
+                    if l_mut:
+                        mutated = True
+                    stripped += l_n
+        for json_key in ("json", "extract"):
+            if json_key in data and data[json_key] is not None:
+                cleaned_j, n_j = _sanitize_json_value(data[json_key], _depth + 1, active, budget)
+                if n_j or cleaned_j is not data[json_key]:
+                    data[json_key] = cleaned_j
+                    stripped += max(n_j, 1) if cleaned_j is not data[json_key] else n_j
+                    mutated = True
+        if "metadata" in data:
+            meta = data["metadata"]
+            mt = type(meta)
+            if mt is dict or mt is list:
+                if id(meta) in active:
+                    data["metadata"] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    data["metadata"] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif mt is dict:
+                    m_mut, m_n = _sanitize_metadata_dict(meta, _depth + 1, active, budget)
+                    if m_mut:
+                        mutated = True
+                    stripped += m_n
+                else:
+                    m_mut, m_n = _sanitize_meta_list(meta, _depth + 1, active, budget)
+                    if m_mut:
+                        mutated = True
+                    stripped += m_n
+            elif mt is str:
+                cleaned, n = _sanitize_field_counted(meta, limit=500)
+                if n or cleaned != meta:
+                    data["metadata"] = cleaned
+                    stripped += max(n, 1) if cleaned != meta else n
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(meta)
+                if changed:
+                    data["metadata"] = new_val
+                    stripped += n_s
+                    mutated = True
+        return mutated, stripped
+    except RecursionError:
+        return True, stripped + 1
+    finally:
+        active.discard(oid)
 
 
-def _sanitize_doc_list(items: list) -> tuple[bool, int]:
+def _sanitize_doc_list(
+    items: list,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+    _budget: list[int] | None = None,
+) -> tuple[bool, int]:
+    if type(items) is not list:
+        return False, 0
+    if _depth >= _MAX_JSON_DEPTH:
+        items[:] = ["[redacted:max-depth]"]
+        return True, 1
+    active = set() if _active is None else _active
+    budget = [0] if _budget is None else _budget
+    oid = id(items)
+    if oid in active:
+        return True, 1
+    if budget[0] >= _MAX_JSON_NODES:
+        items[:] = ["[redacted:max-nodes]"]
+        return True, 1
+    budget[0] += 1
+    active.add(oid)
     mutated = False
     stripped = 0
-    for idx, item in enumerate(items):
-        if isinstance(item, dict):
-            sub_mut, sub_n = _sanitize_doc_object(item)
-            if sub_mut:
+    try:
+        for idx, item in enumerate(items):
+            if budget[0] >= _MAX_JSON_NODES:
+                items[idx:] = ["[redacted:max-nodes]"]
+                stripped += 1
                 mutated = True
-            stripped += sub_n
-        elif isinstance(item, str):
-            cleaned, n = _sanitize_field_counted(item, limit=2048)
-            if n or cleaned != item:
-                items[idx] = cleaned
-                stripped += max(n, 1) if cleaned != item else n
+                break
+            it = type(item)
+            if it is dict:
+                if id(item) in active:
+                    items[idx] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    items[idx] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                else:
+                    sub_mut, sub_n = _sanitize_doc_object(item, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+            elif it is str:
+                budget[0] += 1
+                cleaned, n = _sanitize_field_counted(item, limit=2048)
+                if n or cleaned != item:
+                    items[idx] = cleaned
+                    stripped += max(n, 1) if cleaned != item else n
+                    mutated = True
+            elif item is None or it is bool:
+                budget[0] += 1
+            elif it is int:
+                budget[0] += 1
+                if item.bit_length() > _MAX_INT_BITS:
+                    items[idx] = "[redacted:int-limit]"
+                    stripped += 1
+                    mutated = True
+            elif it is float:
+                budget[0] += 1
+                if not math.isfinite(item):
+                    items[idx] = None
+                    stripped += 1
+                    mutated = True
+            elif it is list:
+                if id(item) in active:
+                    items[idx] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    items[idx] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                else:
+                    sub_mut, sub_n = _sanitize_doc_list(item, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+            else:
+                budget[0] += 1
+                items[idx] = "[redacted:invalid-type]"
+                stripped += 1
                 mutated = True
-    return mutated, stripped
+        return mutated, stripped
+    except RecursionError:
+        items[:] = ["[redacted:max-depth]"]
+        return True, stripped + 1
+    finally:
+        active.discard(oid)
 
 
 def sanitize_firecrawl_reply(path: str, doc: object) -> tuple[bool, int]:
@@ -624,22 +1269,32 @@ def sanitize_firecrawl_reply(path: str, doc: object) -> tuple[bool, int]:
 
     Returns `(mutated, stripped_events_count)`. Clean payloads are left byte-for-byte untouched.
     """
-    if not isinstance(doc, dict) or not is_content_route(path):
+    if type(doc) is not dict:
         return False, 0
-    route = path.split("?", 1)[0].rstrip("/").lower()
+    route = _normalize_route_path(path)
+    if route is None or not _is_normalized_content_route(route):
+        return False, 0
     mutated = False
     stripped = 0
+    active: set[int] = {id(doc)}
+    budget: list[int] = [0]
 
     # Top-level `links` (used by /map)
-    if isinstance(doc.get("links"), list):
-        l_mut, l_n = _sanitize_doc_list(doc["links"])
-        mutated = mutated or l_mut
-        stripped += l_n
+    links = doc.get("links")
+    if type(links) is list:
+        if id(links) in active:
+            doc["links"] = "[redacted:cycle]"
+            mutated = True
+            stripped += 1
+        else:
+            l_mut, l_n = _sanitize_doc_list(links, 0, active, budget)
+            mutated = mutated or l_mut
+            stripped += l_n
 
     # /extract routes return arbitrary user-schema JSON directly under `doc["data"]`.
     data = doc.get("data")
-    if "/extract" in route and data is not None:
-        cleaned_ex, n_ex = sanitize_json_value(data)
+    if _EXTRACT_ROUTE_RE.fullmatch(route) and data is not None:
+        cleaned_ex, n_ex = _sanitize_json_value(data, 0, active, budget)
         if n_ex or cleaned_ex is not data:
             doc["data"] = cleaned_ex
             mutated = True
@@ -647,20 +1302,36 @@ def sanitize_firecrawl_reply(path: str, doc: object) -> tuple[bool, int]:
         return mutated, stripped
 
     # Top-level `data` (dict for /scrape & /search v2; list for /search v1 & /crawl & /batch/scrape)
-    if isinstance(data, dict):
-        d_mut, d_n = _sanitize_doc_object(data)
+    dt = type(data)
+    if dt is dict:
+        if id(data) in active:
+            doc["data"] = "[redacted:cycle]"
+            return True, stripped + 1
+        d_mut, d_n = _sanitize_doc_object(data, 0, active, budget)
         mutated = mutated or d_mut
         stripped += d_n
         # Categorized /search or /search/developer dicts (e.g. {"web": [...], "news": [...], "github": [...]})
-        for key, val in data.items():
-            if key in ("links", "images", "metadata", "json", "extract"):
-                continue
-            if isinstance(val, list):
-                s_mut, s_n = _sanitize_doc_list(val)
-                mutated = mutated or s_mut
-                stripped += s_n
-    elif isinstance(data, list):
-        l_mut, l_n = _sanitize_doc_list(data)
+        active.add(id(data))
+        try:
+            for key, val in list(data.items()):
+                if key in _DOC_HANDLED_KEYS:
+                    continue
+                if type(val) is list:
+                    if id(val) in active:
+                        data[key] = "[redacted:cycle]"
+                        mutated = True
+                        stripped += 1
+                    else:
+                        s_mut, s_n = _sanitize_doc_list(val, 0, active, budget)
+                        mutated = mutated or s_mut
+                        stripped += s_n
+        finally:
+            active.discard(id(data))
+    elif dt is list:
+        if id(data) in active:
+            doc["data"] = "[redacted:cycle]"
+            return True, stripped + 1
+        l_mut, l_n = _sanitize_doc_list(data, 0, active, budget)
         mutated = mutated or l_mut
         stripped += l_n
 
