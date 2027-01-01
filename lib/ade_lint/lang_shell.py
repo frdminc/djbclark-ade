@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import shlex
 import stat
@@ -22,6 +24,9 @@ INLINE_DISABLE = re.compile(rb"(?<![\w-])disable=['\"]?([a-zA-Z0-9,-]+)")
 # ShellCheck can stop parsing or skip analysis entirely when these diagnostics fire.
 PARSE_ERRORS = {"1070", "1071", "1072", "1073", "1088", "1089"}
 ENABLE = re.compile(r"[a-z-]+(?:,[a-z-]+)*")
+MAX_SHEBANG_STEPS = 64
+MAX_CONFIG_BYTES = 256 * 1024
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
 ENV_ASSIGNMENT = re.compile(rb"[A-Za-z_][A-Za-z_0-9]*=")
 ENV_NO_ARG_LONG = frozenset({
     b"--ignore-environment",
@@ -62,7 +67,11 @@ def _shell_shebang(line: bytes) -> bool:
         return False
     tokens = _split_shebang_args(parts[1])
     options_ended = False
+    steps = 0
     while tokens:
+        steps += 1
+        if steps > MAX_SHEBANG_STEPS:
+            return False
         arg = tokens.pop(0)
         if options_ended:
             if ENV_ASSIGNMENT.match(arg):
@@ -139,16 +148,41 @@ def _vet_annotations(root: Path, files: Sequence[str]) -> None:
 def _config_args(path: Path) -> tuple[str, ...] | None:
     """Translate safe .shellcheckrc directives to flags. None means keep looking in parent directories."""
     try:
-        mode = path.lstat().st_mode
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as error:
-        raise core.LintError(f"cannot stat {path}: {error.strerror}") from None
-    if not stat.S_ISREG(mode):
-        raise core.LintError(f"refused ShellCheck config {path}: expected a regular file")
+        if error.errno == errno.ELOOP:
+            raise core.LintError(f"refused ShellCheck config {path}: expected a regular file") from None
+        raise core.LintError(f"cannot read ShellCheck config {path}: {error.strerror}") from None
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise core.LintError(f"cannot stat {path}: {error.strerror}") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise core.LintError(f"refused ShellCheck config {path}: expected a regular file")
+        if info.st_size > MAX_CONFIG_BYTES:
+            raise core.LintError(f"refused ShellCheck config {path}: exceeds {MAX_CONFIG_BYTES} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_CONFIG_BYTES + 1
+        try:
+            while total < limit:
+                chunk = os.read(fd, limit - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        except OSError as error:
+            raise core.LintError(f"cannot read ShellCheck config {path}: {error.strerror}") from None
+    finally:
+        os.close(fd)
+    if total > MAX_CONFIG_BYTES:
+        raise core.LintError(f"refused ShellCheck config {path}: exceeds {MAX_CONFIG_BYTES} bytes")
+    try:
+        lines = b"".join(chunks).decode("utf-8").splitlines()
+    except UnicodeError:
         raise core.LintError(f"cannot read ShellCheck config {path} as UTF-8") from None
     args = []
     for lineno, line in enumerate(lines, 1):
@@ -189,13 +223,18 @@ def _groups(root: Path, files: Sequence[str]) -> dict[tuple[str, ...], list[str]
     return groups
 
 
+def _clean_line(text: str) -> str:
+    """Neutralize control characters, leading `::`, and legacy `##[` workflow-command prefixes."""
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", core.diagnostic_line(text).replace("##[", "#?["))
+
+
 def _emit_cleaned(data: bytes, stream: TextIO) -> None:
     """Print ShellCheck output cleaned of control characters and GitHub workflow-command prefixes."""
     text = data.decode("utf-8", "replace")
     if not text:
         return
     for raw_line in text.splitlines():
-        cleaned = core.diagnostic_line(raw_line).replace("##[", "#?[")
+        cleaned = _clean_line(raw_line)
         if cleaned.strip():
             print(f"ade-lint: shell: {cleaned}", file=stream, flush=True)
         else:
@@ -211,11 +250,11 @@ def _info_pass(tool: str, root: Path, args: Sequence[str], batch: Sequence[str])
                 or (proc.returncode == 1 and not report)):
             raise ValueError
         lines = [
-            core.diagnostic_line(f"{entry['file']}:{entry['line']}:{entry['column']}: "
-                                 f"info SC{entry['code']}: {entry['message']}").replace("##[", "#?[")
+            _clean_line(f"{entry['file']}:{entry['line']}:{entry['column']}: "
+                        f"info SC{entry['code']}: {entry['message']}")
             for entry in report if entry["level"] == "info"
         ]
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, RecursionError):
         raise core.LintError(f"ShellCheck info pass could not check (exit {proc.returncode})") from None
     for line in lines:
         print(f"ade-lint: shell: {line}", flush=True)
