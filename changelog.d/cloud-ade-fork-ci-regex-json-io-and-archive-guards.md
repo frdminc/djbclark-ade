@@ -1,0 +1,2 @@
+### Fixed
+- Hardened `bin/ade_fork_ci.py` regexes to `\A...\Z`, enforced strict container/int/Unicode validation across `Evaluation`, `validate_metadata()`, and `VerifiedArtifact`, added `stdin=subprocess.DEVNULL`, `errors="replace"`, validated timeouts, strict JSON parsing, and ANSI/control/URL-credential error sanitization in `GitHubEvaluation`, and switched archive directory walking, temp file creation, immutable linking, cleanup, and `_file_digest()` to `dir_fd`/`O_NOFOLLOW`-guarded operations with strict `MAX_ARCHIVE_BYTES` enforcement (#1806).
