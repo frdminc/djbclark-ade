@@ -13,6 +13,11 @@ _BEHAVIORS = {"queue", "steer", "interrupt"}
 _VALUE_OPTIONS = {"--prompt", "--prompt-file", "--image", "--host", "--home", "-o", "--format"}
 _PASEO_NAMES = {"paseo", "paseo_bin", "paseo_cli", "paseo_cmd"}
 _SHELL_SEND = re.compile(r"^\s*(?:(?:command|exec)\s+)?(?:paseo|\$paseo)\s+(?:agent\s+)?send(?=\s|$)")
+WORKFLOW_CMD_PREFIX = re.compile(r"^(\s*)::")
+
+
+def _clean_line(line: str) -> str:
+    return WORKFLOW_CMD_PREFIX.sub(r"\1:?:", core.diagnostic_line(line)).replace("##[", "#?[")
 
 
 def source_kind(path: Path) -> str | None:
@@ -90,16 +95,21 @@ def python_commands(source: str) -> Iterator[tuple[int, list[str | None]]]:
 def shell_commands(source: str) -> Iterator[tuple[int, list[str | None]]]:
     # Recognize direct commands. Expanded aliases, substitutions and arbitrary
     # shell programs require runtime checks.
-    pending = ""
-    start = 1
-    for lineno, line in enumerate(source.splitlines(), 1):
-        if not pending:
-            start = lineno
-        if line.endswith("\\"):
-            pending += line[:-1]
-            continue
-        line = pending + line
+    def _logical_lines() -> Iterator[tuple[int, str]]:
         pending = ""
+        start = 1
+        for lineno, line in enumerate(source.splitlines(), 1):
+            if not pending:
+                start = lineno
+            if line.endswith("\\"):
+                pending += line[:-1]
+                continue
+            yield start, pending + line
+            pending = ""
+        if pending:
+            yield start, pending
+
+    for start, line in _logical_lines():
         match = _SHELL_SEND.search(line)
         if match is None:
             continue
@@ -125,9 +135,9 @@ def check(root: Path, files: Sequence[str]) -> int:
             commands = python_commands(source) if source_kind(path) == "python" else shell_commands(source)
             for lineno, words in commands:
                 if not has_behavior(words):
-                    print(f"{core.diagnostic_line(name)}:{lineno}: Paseo send needs an explicit --behavior")
+                    print(_clean_line(f"{name}:{lineno}: Paseo send needs an explicit --behavior"), flush=True)
                     result = max(result, core.FINDINGS)
-        except (OSError, UnicodeError, SyntaxError) as exc:
-            print(f"{core.diagnostic_line(name)}: cannot check Paseo sends ({type(exc).__name__})")
+        except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError) as exc:
+            print(_clean_line(f"{name}: cannot check Paseo sends ({type(exc).__name__})"), flush=True)
             result = max(result, core.FAILED)
     return result
