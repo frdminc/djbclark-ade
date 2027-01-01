@@ -421,3 +421,268 @@ def test_ff_checkout_and_unhold_hardened_against_merge_autostash(tmp_path: Path,
     assert _git(work, "stash", "list") == ""
     assert any("--no-autostash" in call for call in merge_calls), merge_calls
 
+
+def test_git_run_out_z_and_env_hardening(tmp_path: Path, monkeypatch):
+    _, _, work, c0 = _make_repo_pair(tmp_path, name="git-harden")
+
+    class _BytesPath:
+        def __fspath__(self):
+            return b"/bad"
+
+    # Non-str / non-PathLike and NUL / whitespace / control / bidi / surrogate inputs rejected.
+    bad_repos = [None, 123, b"repo", _BytesPath(), "", f" {work}", f"{work} ", "bad\x00repo", "bad\u202erepo", "bad\ud800repo", "bad\u2028repo"]
+    for bad in bad_repos:
+        rc, out, err = ffc.git_run(bad, "status")
+        assert rc == 127 and out == "" and err
+        ok_o, _, err_o = ffc.git_out(bad, "status")
+        assert ok_o is False and err_o
+        ok_z, fields_z, err_z = ffc.git_z(bad, "status")
+        assert ok_z is False and fields_z == [] and err_z
+
+    for bad_bin in [None, 123, b"git", _BytesPath(), "", " git ", "git\x00x", "git\u202e", "git\ud800", "git\n"]:
+        rc, _, err = ffc.git_run(work, "status", git_bin=bad_bin)
+        assert rc == 127 and err
+
+    for bad_arg in [None, 123, b"status", _BytesPath(), "foo\x00bar"]:
+        rc, _, err = ffc.git_run(work, bad_arg)
+        assert rc == 127 and err
+
+    # Timeout validation rejects bool, non-positive, non-finite, overflow (10**400), and > 86400.
+    for bad_to in [True, False, 0, 0.0, -1, float("nan"), float("inf"), float("-inf"), 10**400, 86400.1, "5"]:
+        rc, _, err = ffc.git_run(work, "rev-parse", "HEAD", timeout=bad_to)
+        assert rc == 127 and "timeout" in err
+
+    # Non-int returncode (including bool True) rejected.
+    class _FakeProc:
+        def __init__(self, rc, stdout="ok\n", stderr=""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    for bad_rc in [True, False, "0", None, 0.0]:
+        monkeypatch.setattr(subprocess, "run", lambda *a, _rc=bad_rc, **kw: _FakeProc(_rc))
+        rc, _, err = ffc.git_run(work, "rev-parse", "HEAD")
+        assert rc == 127 and "returncode" in err
+
+    # Subprocess exceptions caught and error strings sanitized (ANSI, Cc/Cf/Cs/Zl/Zp, URL secrets).
+    dirty_msg = (
+        "\x1b[31mfatal\x1b[0m: \x1b]0;title\x07https://alice:s3cr3t@example.com/org/repo.git"
+        "?token=abc#frag\u202e\nline2\u2028\u2029\x00\ud800"
+    )
+    for exc in [
+        OSError(dirty_msg),
+        ValueError(dirty_msg),
+        OverflowError(dirty_msg),
+        subprocess.SubprocessError(dirty_msg),
+    ]:
+        def _boom(*a, _e=exc, **kw):
+            raise _e
+
+        monkeypatch.setattr(subprocess, "run", _boom)
+        rc, _, err = ffc.git_run(work, "status")
+        assert rc == 127
+        assert "alice" not in err and "s3cr3t" not in err and "token=abc" not in err and "#frag" not in err
+        assert "\x1b" not in err and "\u202e" not in err and "\n" not in err
+        assert "\u2028" not in err and "\u2029" not in err and "\x00" not in err and "\ud800" not in err
+        assert "https://example.com/org/repo.git" in err
+
+    def _timeout_boom(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd=a[0], timeout=kw["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", _timeout_boom)
+    rc_t, _, err_t = ffc.git_run(
+        work, "fetch", "https://bob:pw@example.com/r.git?tok=9#x", timeout=1.5,
+    )
+    assert rc_t == 124
+    assert "bob" not in err_t and "pw@" not in err_t and "tok=9" not in err_t and "#x" not in err_t
+    assert "https://example.com/r.git" in err_t
+
+    # git_env strips location vars and preserves hardening defaults.
+    monkeypatch.setenv("GIT_DIR", "evil")
+    monkeypatch.setenv("GIT_WORK_TREE", "evil")
+    env = ffc.git_env()
+    assert "GIT_DIR" not in env and "GIT_WORK_TREE" not in env
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["LC_ALL"] == "C"
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+
+    # normalize_sha still trims surrounding whitespace as documented.
+    assert ffc.normalize_sha(f"  {c0.upper()} \n") == c0
+
+    # git_out / git_z sanitize stderr from subprocess failures.
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _FakeProc(1, stdout="", stderr=dirty_msg))
+    ok_o, _, err_o = ffc.git_out(work, "status")
+    assert ok_o is False and "alice" not in err_o and "s3cr3t" not in err_o and "\x1b" not in err_o and "\u202e" not in err_o
+    ok_z, _, err_z = ffc.git_z(work, "status")
+    assert ok_z is False and "alice" not in err_z and "s3cr3t" not in err_z and "token=abc" not in err_z
+
+
+def test_ops_flock_hardening(tmp_path: Path, monkeypatch):
+    import errno
+    import fcntl
+    import stat
+
+    import pytest
+
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    _, seed, work, c0 = _make_repo_pair(tmp_path, name="flock-harden")
+    c1 = _publish(seed, {"a.txt": "v1\n"}, "c1")
+
+    # Invalid timeout values refused.
+    lock_ok = tmp_path / "clean.lock"
+    for bad_to in [True, False, -0.01, float("nan"), float("inf"), float("-inf"), 10**400, 86400.1, "1"]:
+        with pytest.raises(ValueError), ffc._ops_flock(lock_ok, timeout=bad_to):
+            pass
+
+    # Invalid lock paths refused (NUL, control, bidi, surrogate, trailing slash, ..).
+    for bad_lp in ["", "a\x00b.lock", "a\u202eb.lock", "a\ud800b.lock", "a\nb.lock", f"{tmp_path}/", str(tmp_path / ".." / "x.lock")]:
+        with pytest.raises(ValueError), ffc._ops_flock(bad_lp):
+            pass
+
+    # Symlinked ancestor refused before creating child directory.
+    real_dir = tmp_path / "real-parent"
+    real_dir.mkdir()
+    link_dir = tmp_path / "sym-parent"
+    link_dir.symlink_to(real_dir)
+    nested_lock = link_dir / "should-not-exist" / "ops.lock"
+    with pytest.raises(OSError) as exc_sym:
+        with ffc._ops_flock(nested_lock):
+            pass
+    assert exc_sym.value.errno == errno.ELOOP
+    assert not (real_dir / "should-not-exist").exists()
+
+    res_sym = ffc.ff_checkout(work, c1, fetch=True, ops_lock_path=nested_lock, claims_mod=claims_lib)
+    assert res_sym["ok"] is False and res_sym["outcome"] == "failed" and res_sym["reason"] == "ops_lock_error"
+    assert _git(work, "rev-parse", "HEAD") == c0
+
+    # Symlinked lockfile itself refused.
+    target_file = tmp_path / "target.lock"
+    target_file.write_text("", encoding="utf-8")
+    sym_lock = tmp_path / "sym.lock"
+    sym_lock.symlink_to(target_file)
+    with pytest.raises(OSError) as exc_file_sym:
+        with ffc._ops_flock(sym_lock):
+            pass
+    assert exc_file_sym.value.errno == errno.ELOOP
+
+    # Non-regular file (FIFO) refused without hanging.
+    fifo_path = tmp_path / "pipe.lock"
+    os.mkfifo(fifo_path)
+    with pytest.raises(OSError) as exc_fifo:
+        with ffc._ops_flock(fifo_path, timeout=0.0):
+            pass
+    assert exc_fifo.value.errno == errno.EINVAL
+
+    # Existing lockfile with loose perms is tightened via fchmod to 0o600 and uses dir_fd + O_NOFOLLOW/O_NONBLOCK/O_CLOEXEC.
+    loose_lock = tmp_path / "sub" / "loose.lock"
+    loose_lock.parent.mkdir()
+    loose_lock.write_text("", encoding="utf-8")
+    os.chmod(loose_lock, 0o644)
+
+    open_calls: list[tuple[object, int, dict[str, object]]] = []
+    real_open = os.open
+
+    def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+        open_calls.append((path, flags, {"mode": mode, "dir_fd": dir_fd}))
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    with ffc._ops_flock(loose_lock, timeout=0.0):
+        assert stat.S_IMODE(os.lstat(loose_lock).st_mode) == 0o600
+        # Lockfile itself was opened via dir_fd with NOFOLLOW, NONBLOCK, CLOEXEC.
+        lock_call = open_calls[-1]
+        assert lock_call[0] == "loose.lock"
+        assert lock_call[2]["dir_fd"] is not None
+        assert lock_call[1] & os.O_NOFOLLOW
+        assert lock_call[1] & os.O_NONBLOCK
+        assert lock_call[1] & os.O_CLOEXEC
+        # Parent dir opened with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC before lockfile.
+        dir_call = open_calls[-2]
+        assert dir_call[1] & os.O_DIRECTORY
+        assert dir_call[1] & os.O_NOFOLLOW
+        assert dir_call[1] & os.O_CLOEXEC
+
+    # timeout=0.0 defers immediately when lock is already held.
+    fd = real_open(str(loose_lock), os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(TimeoutError), ffc._ops_flock(loose_lock, timeout=0.0):
+            pass
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_ref_owner_reason_validation_and_symlink_gitdir_checks(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    _, seed, work, c0 = _make_repo_pair(tmp_path, name="ref-harden")
+    c1 = _publish(seed, {"a.txt": "v1\n"}, "c1")
+    _git(work, "fetch", "-q", "origin")
+
+    bad_tokens = ["--evil", "-o", "a\x00b", "a\u202eb", "a\ud800b", "a\nb", "", " bad", "bad "]
+    for bad in bad_tokens:
+        assert ffc.remote_default_branch(work, remote=bad) == (None, None)
+        ok_col, _, _, err_col = ffc.check_ff_collisions(work, bad, c1)
+        assert ok_col is False and err_col
+        ok_col2, _, _, err_col2 = ffc.check_ff_collisions(work, c0, bad)
+        assert ok_col2 is False and err_col2
+        assert ffc.validate_ff_target(work, c1, upstream_tip=bad)["ok"] is False
+        assert ffc.validate_ff_target(work, c1, remote_head_ref=bad)["ok"] is False
+        if bad != "":
+            assert ffc.validate_ff_target(work, c1, head=bad)["ok"] is False
+        assert ffc.check_active_claim(work, expected_owner=bad, claims_mod=claims_lib)["blocked"] is True
+        assert ffc.inspect_checkout(work, expected_owner=bad, claims_mod=claims_lib)["ok"] is False
+        assert ffc.ff_checkout(work, c1, expected_owner=bad, claims_mod=claims_lib)["ok"] is False
+        assert ffc.rollback_detach(work, c0, expected_head=c1, claim_owner=bad, claims_mod=claims_lib)["ok"] is False
+        assert ffc.unhold_checkout(work, c1, rollback_sha=c0, bad_sha=c0, remote=bad, claims_mod=claims_lib)["ok"] is False
+        assert ffc.unhold_checkout(work, c1, rollback_sha=c0, bad_sha=c0, default_branch=bad, claims_mod=claims_lib)["ok"] is False
+        assert ffc.unhold_checkout(work, c1, rollback_sha=c0, bad_sha=c0, claim_owner=bad, claims_mod=claims_lib)["ok"] is False
+        ok_acq, _, _ = ffc.acquire_hold_claim(
+            work, branch="master", base_sha=c0, claim_owner=bad, claims_mod=claims_lib,
+        )
+        assert ok_acq is False
+        ok_acq_p, _, _ = ffc.acquire_hold_claim(
+            work, branch="master", base_sha=c0, purpose=bad, claims_mod=claims_lib,
+        )
+        assert ok_acq_p is False
+        if bad != "":
+            ok_acq_b, _, _ = ffc.acquire_hold_claim(
+                work, branch=bad, base_sha=c0, claims_mod=claims_lib,
+            )
+            assert ok_acq_b is False
+            ok_rel, _ = ffc.release_hold_claim(bad, repo=work, claims_mod=claims_lib)
+            assert ok_rel is False
+        ok_rel_o, _ = ffc.release_hold_claim("some-claim", repo=work, claim_owner=bad, claims_mod=claims_lib)
+        assert ok_rel_o is False
+
+    # Valid purpose with internal spaces succeeds.
+    ok_acq_good, cid_good, err_good = ffc.acquire_hold_claim(
+        work, branch="master", base_sha=c0, purpose="rollback hold reason", claims_mod=claims_lib,
+    )
+    assert ok_acq_good is True and cid_good and err_good is None
+    assert ffc.release_hold_claim(cid_good, repo=work, claims_mod=claims_lib) == (True, None)
+
+    # Valid git worktree (regular-file .git pointer) is accepted.
+    wt = tmp_path / "linked-wt"
+    _git(work, "worktree", "add", "-q", "-b", "wt-branch", str(wt), c0)
+    assert wt.joinpath(".git").is_file()
+    assert ffc.resolve_git_dir(wt) is not None
+    assert ffc.check_in_progress(wt) is None
+
+    # Dangling symlink control file (MERGE_HEAD) is caught via follow_symlinks=False.
+    wt_gdir = ffc.resolve_git_dir(wt)
+    assert wt_gdir is not None
+    dangling = wt_gdir / "MERGE_HEAD"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    assert ffc.check_in_progress(wt) == "merge"
+    assert ffc.inspect_checkout(wt, claims_mod=claims_lib)["reason"] == "in_progress:merge"
+    dangling.unlink()
+
+    # Symlinked .git directory is rejected by resolve_git_dir and inspect_checkout.
+    fake_repo = tmp_path / "sym-git-repo"
+    fake_repo.mkdir()
+    (fake_repo / ".git").symlink_to(work / ".git")
+    assert ffc.resolve_git_dir(fake_repo) is None
+    assert ffc.inspect_checkout(fake_repo, claims_mod=claims_lib)["reason"] == "not_worktree_root"
