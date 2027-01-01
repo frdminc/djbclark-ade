@@ -652,5 +652,73 @@ class TestCli(Base):
                 r.main(list(argv))
 
 
+class TestPlentyMinThresholds(Base):
+    """Carried 100(L1): plenty_min is a plenty_kinds eligibility gate, distinct from admission floors."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (
+            mock.patch.object(r, "PLENTY_MIN", 20.0),
+            mock.patch.object(r, "estimate_floor", return_value=(0.0, None)),
+            mock.patch.object(r, "kind_rows", return_value=[]),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_floors_short_reason_and_recovered_plenty_vs_admission_floor(self):
+        plenty = svc("w8-plenty", 1, plenty_kinds=("code",))
+        plain = svc("w8-plain", 2)
+        with mock.patch.object(r, "discover", return_value=[plenty, plain]), \
+             mock.patch.object(r, "SERVICES", (plenty, plain)), \
+             mock.patch.object(r, "BY_NAME", {"w8-plenty": plenty, "w8-plain": plain}):
+            # Between min_headroom (15%) and PLENTY_MIN (20%): plenty_kinds fails plenty_min, plain is usable.
+            self.assertEqual(ra.floors(r, plenty, "code", reading(17), 15.0), [("remaining", 17, 20.0)])
+            self.assertEqual(ra.floors(r, plain, "code", reading(17), 15.0), [("remaining", 17, 15.0)])
+            self.assertEqual(ra.short_reason(r, plenty, "code", {"w8-plenty": reading(17)}, 15.0, None),
+                             "remaining 17% left < plenty_min 20%")
+            self.assertIsNone(ra.short_reason(r, plain, "code", {"w8-plain": reading(17)}, 15.0, None))
+            # Below both min_headroom and PLENTY_MIN: PLENTY_MIN is higher and checked first in eligible().
+            self.assertEqual(ra.short_reason(r, plenty, "code", {"w8-plenty": reading(10)}, 15.0, None),
+                             "remaining 10% left < plenty_min 20%")
+            self.assertEqual(ra.short_reason(r, plain, "code", {"w8-plain": reading(10)}, 15.0, None),
+                             "remaining 10% left < floor 15%")
+            # Tie (min_headroom == PLENTY_MIN == 20%): admission floor binds, so wording stays "floor".
+            self.assertEqual(ra.short_reason(r, plenty, "code", {"w8-plenty": reading(18)}, 20.0, None),
+                             "remaining 18% left < floor 20%")
+            # recovered() applies restore_margin (10) to the binding threshold (20 for plenty, 15 for plain).
+            self.assertFalse(ra.recovered(r, plenty, "code", {"w8-plenty": reading(25)}, 15.0, 10.0, None))
+            self.assertTrue(ra.recovered(r, plain, "code", {"w8-plain": reading(25)}, 15.0, 10.0, None))
+            self.assertTrue(ra.recovered(r, plenty, "code", {"w8-plenty": reading(30)}, 15.0, 10.0, None))
+            # adjust() switch event records the plenty_min reason verbatim.
+            state = self.run_adjust(["code"], {"w8-plenty": reading(80), "w8-plain": reading(80)})["state"]
+            sw = self.run_adjust(["code"], {"w8-plenty": reading(17), "w8-plain": reading(80)}, state,
+                                 now=NOW + timedelta(minutes=5))
+            self.assertEqual(self.pools(sw), ["w8-plain"])
+            self.assertEqual(sw["events"][0]["why"], "remaining 17% left < plenty_min 20%")
+
+    def test_reserve_floor_above_plenty_min_reports_floor(self):
+        reserve = svc("w8-reserve", 1, plenty_kinds=("code",), reserve_floor=25.0)
+        with mock.patch.object(r, "discover", return_value=[reserve]), \
+             mock.patch.object(r, "SERVICES", (reserve,)), \
+             mock.patch.object(r, "BY_NAME", {"w8-reserve": reserve}):
+            self.assertEqual(ra.floors(r, reserve, "code", reading(22), 15.0), [("remaining", 22, 25.0)])
+            self.assertEqual(ra.short_reason(r, reserve, "code", {"w8-reserve": reading(22)}, 15.0, None),
+                             "remaining 22% left < floor 25%")
+            self.assertFalse(ra.recovered(r, reserve, "code", {"w8-reserve": reading(30)}, 15.0, 10.0, None))
+            self.assertTrue(ra.recovered(r, reserve, "code", {"w8-reserve": reading(35)}, 15.0, 10.0, None))
+
+    def test_fable_sublimit_keeps_floor_label_even_with_plenty_kinds(self):
+        claude = svc("claude", 1, kind="frontier", plenty_kinds=("frontier",))
+        quota = {"claude": {"remaining": 80.0, "sublimits": {"fable": 5.0}}}
+        with mock.patch.object(r, "discover", return_value=[claude]), \
+             mock.patch.object(r, "SERVICES", (claude,)), \
+             mock.patch.object(r, "BY_NAME", {"claude": claude}), \
+             mock.patch.object(r, "frontier_gate", return_value={"frontier1_min_left": 15.0, "frontier1_window_min_left": 15.0}):
+            self.assertEqual(ra.floors(r, claude, "frontier", quota["claude"], 15.0),
+                             [("remaining", 80.0, 20.0), ("fable sublimit", 5.0, 15.0)])
+            self.assertEqual(ra.short_reason(r, claude, "frontier", quota, 15.0, None),
+                             "fable sublimit 5% left < floor 15%")
+
+
 if __name__ == "__main__":
     unittest.main()

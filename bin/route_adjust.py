@@ -196,13 +196,14 @@ def log_events(directory: Path, events: list[dict[str, Any]]) -> None:
 
 def floors(router: Any, svc: Any, kind: str, info: dict[str, Any], min_headroom: float
            ) -> list[tuple[str, float | None, float]]:
-    """(label, reading, floor) for each simple number that gates `kind` on `svc`, for the reason text:
-    the pool's tightest window against the router floor (a reserve's own floor, codex's `plenty_min`
-    for an everyday kind), and claude's Fable sublimit for `frontier`."""
-    floor = max(min_headroom, svc.reserve_floor or 0.0)
+    """(label, reading, threshold) for each simple number that gates `kind` on `svc`, for the reason text:
+    the pool's tightest window against the binding threshold — the admission floor (`max(min_headroom,
+    svc.reserve_floor)`), or `router.PLENTY_MIN` when it is higher for a `plenty_kinds` eligibility gate
+    (distinct from an admission floor) — and claude's Fable sublimit for `frontier`."""
+    threshold = max(min_headroom, svc.reserve_floor or 0.0)
     if kind in (svc.plenty_kinds or ()):
-        floor = max(floor, router.PLENTY_MIN)
-    rows: list[tuple[str, float | None, float]] = [("remaining", info.get("remaining"), floor)]
+        threshold = max(threshold, router.PLENTY_MIN)
+    rows: list[tuple[str, float | None, float]] = [("remaining", info.get("remaining"), threshold)]
     if svc.name == "claude" and kind == "frontier":
         gate = router.frontier_gate()["frontier1_min_left"]
         rows.append(("fable sublimit", (info.get("sublimits") or {}).get("fable"), gate))
@@ -218,9 +219,12 @@ def short_reason(router: Any, svc: Any, kind: str, quota: dict[str, Any], min_he
         return None
     if router.pool_usable(svc, kind, quota, min_headroom=min_headroom, repo=repo):
         return None
-    for label, value, floor in floors(router, svc, kind, info, min_headroom):
-        if value is not None and value < floor:
-            return f"{label} {value:.0f}% left < floor {floor:.0f}%"
+    admission_floor = max(min_headroom, svc.reserve_floor or 0.0)
+    plenty_binds = kind in (svc.plenty_kinds or ()) and router.PLENTY_MIN > admission_floor
+    for label, value, threshold in floors(router, svc, kind, info, min_headroom):
+        if value is not None and value < threshold:
+            gate = "plenty_min" if label == "remaining" and plenty_binds else "floor"
+            return f"{label} {value:.0f}% left < {gate} {threshold:.0f}%"
     return "slice does not fit the remaining window"
 
 
@@ -233,8 +237,9 @@ def _cut(value: Any, margin: float) -> Any:
 def recovered(router: Any, svc: Any, kind: str, quota: dict[str, Any], min_headroom: float,
               margin: float, repo: str | None) -> bool:
     """Would the pool still take `kind` with `margin` points less in every reading? That puts the margin on
-    the floor that actually binds (min/reserve floor, plenty_min, the Fable sublimit, the slice's
-    estimate floor and measured history), not just on min_headroom."""
+    the threshold that actually binds (the admission floor `max(min_headroom, reserve_floor)`, the
+    `plenty_kinds` eligibility gate `plenty_min`, the Fable sublimit, or the slice's estimate floor and
+    measured history), not just on min_headroom."""
     info = quota.get(svc.name) or {}
     if info.get("remaining") is None:
         return False
