@@ -1,0 +1,2 @@
+### Added
+- Added the `council` skill (`skills/council/SKILL.md`, indexed in `docs/skills.md` and marked adopted in `docs/t3code-tstack-evaluation.md`) for bounded parallel 2–3 vendor read-only code-quality reviews routed via `bin/route_agent.py plan` and `bin/ade-worker-run`, adapted from MIT `t3dotgg/tstack` `council` and `sol-loop` to run beside `bin/review-pr` and the `adversary` sub-agent (#1697)
