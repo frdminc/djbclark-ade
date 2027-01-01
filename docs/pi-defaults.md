@@ -11,8 +11,10 @@ custom entry supplies direct summaries without depending on Pi's internal state-
 
 A1. Select `ade/auto` in Pi or the Paseo model selector. A new automatic session
 starts with kind `code`. `/ade-task research` establishes an explicit next task;
-other kinds are `code`, `bulk`, `mechanical`, `judgment` and `frontier`. A kind
-without a qualified Pi route stops visibly instead of borrowing a weaker tier.
+other kinds are `code`, `bulk`, `mechanical`, and `judgment`. `frontier` is not
+supported on Pi pools (`ade/auto` never routes `frontier`), and `api-only` is
+SDK-only. A kind without a qualified Pi route stops visibly instead of borrowing
+a weaker tier.
 
 A2. `/ade-task code --native-tools` remains accepted. All automatic Pi routes
 now use direct Pi tools. The command requires an idle session with no queued

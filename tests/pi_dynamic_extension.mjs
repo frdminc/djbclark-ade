@@ -211,6 +211,24 @@ test("invalid command arguments do not create a boundary", async () => {
   assert.equal(h.entries.length, 0);
 });
 
+test("ade-task accepts supported Pi kinds and rejects frontier and api-only", async () => {
+  const h = harness();
+  for (const kind of ["code", "mechanical", "bulk", "research", "judgment"]) {
+    const before = h.entries.length;
+    await h.task(kind);
+    assert.equal(h.entries.length, before + 1);
+    assert.equal(h.entries.at(-1).customType, "ade.task");
+    assert.equal(h.entries.at(-1).data.kind, kind);
+  }
+  const accepted = h.entries.length;
+  for (const rejected of ["frontier", "api-only"]) {
+    const notices = h.notices.length;
+    await h.task(rejected);
+    assert.equal(h.entries.length, accepted);
+    assert.match(h.notices[notices], /Use \/ade-task \[kind\] \[--native-tools\]\./);
+  }
+});
+
 test("direct summary reads stored physical choice without consuming pending epoch", async () => {
   const h = harness([{ json: answer() }, { json: answer(second, "zai", "research") }]);
   const initial = await h.route();

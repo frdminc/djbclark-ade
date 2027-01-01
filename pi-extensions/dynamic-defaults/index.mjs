@@ -8,7 +8,7 @@ const TASK_ENTRY = "ade.task";
 const ROUTE_ENTRY = "ade.route";
 const FAILURE_ENTRY = "ade.failure";
 const ACCOUNT_BOUND_SERVICES = new Set(["clinepass", "go"]);
-const KINDS = new Set(["code", "mechanical", "bulk", "research", "judgment", "frontier"]);
+const KINDS = new Set(["code", "mechanical", "bulk", "research", "judgment"]);
 const INITIAL = Object.freeze({ epoch: "initial", kind: "code", nativeTools: false });
 const FIXED_ERROR = "ADE Auto could not select an available model.";
 const safeName = (value) => typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value);
