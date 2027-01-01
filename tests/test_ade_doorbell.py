@@ -548,3 +548,75 @@ def test_settings_template_registers_doorbell_inbox_hook_in_posttooluse_only():
             continue
         cmds = [h["command"] for g in groups for h in g["hooks"]]
         assert not any("doorbell_inbox_hook.py" in cmd for cmd in cmds), f"unexpected registration in {event}"
+
+
+def _write_fallback_peer_trust_config(tmp_path: Path, mode: str) -> Path:
+    cfg = tmp_path / f"peer-trust-{mode}.toml"
+    if mode == "missing":
+        return cfg
+    if mode == "invalid":
+        cfg.write_text("[sensitive\ntitle_patterns = [\n", encoding="utf-8")
+        return cfg
+    if mode == "empty_table":
+        cfg.write_text("[sensitive]\n", encoding="utf-8")
+        return cfg
+    if mode == "empty_lists":
+        cfg.write_text("[sensitive]\nids = []\ntitle_patterns = []\n", encoding="utf-8")
+        return cfg
+    raise ValueError(f"unknown fallback config mode: {mode}")
+
+
+@pytest.mark.parametrize("mode", ["missing", "invalid", "empty_table", "empty_lists"])
+def test_default_sensitive_patterns_fallback_matching(tmp_path, monkeypatch, mode):
+    cfg = _write_fallback_peer_trust_config(tmp_path, mode)
+    monkeypatch.setenv("ADE_PEER_TRUST_CONFIG", str(cfg))
+    monkeypatch.setenv("PASEO_HOME", str(tmp_path / "paseo-home"))
+
+    ids, compiled = bell._peer_trust_sensitive_config()
+    assert ids == set()
+    assert [p.pattern for p in compiled] == list(bell.DEFAULT_SENSITIVE_PATTERNS)
+
+    internal_titles = (
+        "CI failure triage",
+        "flake triage",
+        "bug triage",
+        "triage-notes",
+        "mypr-triage",
+        "pr-triage2",
+        "triage_pr2",
+        "expr-triage",
+        "triage_prd",
+        "CI: triage",
+        "bug: triage",
+    )
+    for title in internal_titles:
+        assert not bell.is_external_review({"id": TARGET, "title": title}, ident=TARGET), (
+            f"mode={mode} falsely flagged {title!r}"
+        )
+
+    sensitive_titles = (
+        "PR triage",
+        "prs-triage",
+        "issue_triage",
+        "issues triage",
+        "external triage",
+        "untrusted-triage",
+        "triage pr",
+        "triage-issues",
+        "external_pr_triage",
+        "pr_triage_worker",
+        "my_pr_triage",
+        "triage_pr_123",
+        "untrusted_triage_bot",
+        "triage-external",
+        "triage: PR #123",
+        "pr/triage",
+        "injection",
+        "review-pr",
+        "pr-review",
+        "adversary",
+    )
+    for title in sensitive_titles:
+        assert bell.is_external_review({"id": TARGET, "title": title}, ident=TARGET), (
+            f"mode={mode} missed sensitive title {title!r}"
+        )
