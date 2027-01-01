@@ -25,6 +25,7 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 MAX_RECORD_BYTES = 256 * 1024
+MAX_TOKEN_CHARS = 128
 ACTIVE_HANDOFF_STATUSES = frozenset({
     "awaiting-ack",
     "ack-pending-turn",
@@ -33,29 +34,62 @@ ACTIVE_HANDOFF_STATUSES = frozenset({
     "archived",
 })
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_CTRL_OR_LINEBREAK_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
 
 
-def _state_dir(env: dict[str, str]) -> Path:
-    raw = (env.get("ADE_SELF_SESSION_STATE") or "").strip()
-    if raw:
-        return Path(raw)
-    return Path.home() / ".local/state/djbclark-ade/self-session"
+def _sanitize_token(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return "?"
+    cleaned = " ".join(_CTRL_OR_LINEBREAK_RE.sub(" ", raw).split())
+    if not cleaned:
+        return "?"
+    return cleaned[:MAX_TOKEN_CHARS].rstrip() or "?"
 
 
-def _paseo_home(env: dict[str, str]) -> str:
-    raw = (env.get("PASEO_HOME") or "").strip()
-    p = Path(raw) if raw else (Path.home() / ".paseo")
+def _sanitize_display_path(path: Path) -> str:
+    return _CTRL_OR_LINEBREAK_RE.sub(" ", str(path))
+
+
+def _state_dir(env: dict[str, str]) -> Path | None:
+    raw_val = env.get("ADE_SELF_SESSION_STATE")
+    if isinstance(raw_val, str):
+        if "\x00" in raw_val:
+            return None
+        raw = raw_val.strip()
+    else:
+        raw = ""
     try:
-        return str(p.expanduser().resolve())
-    except OSError:
-        return str(p.expanduser())
+        expanded = Path(raw).expanduser() if raw else (Path.home() / ".local/state/djbclark-ade/self-session")
+        # Refuse only a symlinked leaf state directory (not ancestor symlinks such as /var -> /private/var).
+        if "\x00" in str(expanded) or expanded.is_symlink():
+            return None
+        return expanded
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _paseo_home(env: dict[str, str]) -> str | None:
+    raw_val = env.get("PASEO_HOME")
+    if isinstance(raw_val, str):
+        if "\x00" in raw_val:
+            return None
+        raw = raw_val.strip()
+    else:
+        raw = ""
+    try:
+        p = Path(raw) if raw else (Path.home() / ".paseo")
+        resolved = p.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    resolved_str = str(resolved)
+    return None if "\x00" in resolved_str else resolved_str
 
 
 def _read_regular_json(path: Path) -> dict[str, Any] | None:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(str(path), flags)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
@@ -73,7 +107,7 @@ def _read_regular_json(path: Path) -> dict[str, Any] | None:
                 return None
         data = json.loads(b"".join(chunks).decode("utf-8"))
         return data if isinstance(data, dict) else None
-    except Exception:
+    except (OSError, ValueError, RecursionError):
         return None
     finally:
         os.close(fd)
@@ -83,32 +117,50 @@ def build_warning(env: dict[str, str]) -> str | None:
     my_id = (env.get("PASEO_AGENT_ID") or "").strip()
     if not my_id or not UUID_RE.fullmatch(my_id):
         return None
-    rec_path = _state_dir(env) / f"handoff-{my_id}.json"
+    state_dir = _state_dir(env)
+    if state_dir is None:
+        return None
+    rec_path = state_dir / f"handoff-{my_id}.json"
     record = _read_regular_json(rec_path)
     if not record:
         return None
     if record.get("kind") != "handoff" or record.get("predecessor") != my_id:
         return None
-    status = str(record.get("status") or "").strip()
+    raw_status = record.get("status")
+    if not isinstance(raw_status, str):
+        return None
+    status = raw_status.strip()
     if status not in ACTIVE_HANDOFF_STATUSES:
         return None
-    successor = str(record.get("successor") or "").strip()
+    raw_successor = record.get("successor")
+    if not isinstance(raw_successor, str):
+        return None
+    successor = raw_successor.strip()
     if not successor or successor == my_id or not UUID_RE.fullmatch(successor):
         return None
-    rec_home = str(record.get("home") or "").strip()
+    raw_home = record.get("home")
+    if raw_home is not None and not isinstance(raw_home, str):
+        return None
+    rec_home = (raw_home or "").strip()
     if rec_home:
+        if "\x00" in rec_home:
+            return None
+        paseo_home = _paseo_home(env)
+        if paseo_home is None:
+            return None
         try:
             rec_home_norm = str(Path(rec_home).expanduser().resolve())
-        except OSError:
-            rec_home_norm = rec_home
-        if rec_home_norm != _paseo_home(env):
+        except (OSError, RuntimeError, ValueError):
             return None
-    token = str(record.get("token") or "").strip() or "?"
+        if rec_home_norm != paseo_home:
+            return None
+    token = _sanitize_token(record.get("token"))
+    rec_path_display = _sanitize_display_path(rec_path)
     my_short = my_id[:7]
     succ_short = successor[:7]
     return (
         f"[handed-off-predecessor-guard] STOP — THIS SESSION {my_short} ({my_id}) HAS ALREADY HANDED OFF "
-        f"TO SUCCESSOR {succ_short} ({successor}) (status={status}, token={token}, record={rec_path}).\n"
+        f"TO SUCCESSOR {succ_short} ({successor}) (status={status}, token={token}, record={rec_path_display}).\n"
         f"Do NOT start new project edits, commits, deploys, or host writes without first checking with "
         f"successor {succ_short} ({successor}) or receiving explicit operator confirmation to override the handoff. "
         f"If you were woken by an operator approval meant for the active lead, tell the operator this is the "
@@ -116,14 +168,39 @@ def build_warning(env: dict[str, str]) -> str | None:
     )
 
 
+def _write_warning(msg: str) -> None:
+    if sys.stdout is None:
+        return
+    safe_bytes = f"{msg}\n".encode("utf-8", "replace")
+    safe_line = safe_bytes.decode("utf-8")
+    try:
+        try:
+            sys.stdout.write(safe_line)
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            buf = getattr(sys.stdout, "buffer", None)
+            if buf is not None:
+                buf.write(safe_bytes)
+                buf.flush()
+            else:
+                encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+                sys.stdout.write(safe_line.encode(encoding, "replace").decode(encoding, "replace"))
+                sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
 def main() -> int:
     try:
-        # Drain hook stdin without failing if empty or non-JSON.
-        if not sys.stdin.isatty():
-            sys.stdin.read(65536)
+        # Drain hook stdin in its own guard so bad UTF-8 or a closed stream cannot suppress the warning.
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                sys.stdin.read(65536)
+        except (OSError, ValueError):
+            pass
         msg = build_warning(dict(os.environ))
         if msg:
-            print(msg)
+            _write_warning(msg)
     except Exception:
         pass
     return 0
