@@ -1,0 +1,3 @@
+### Fixed
+
+- Hardened `claude/hooks/graft_grep_nudge.py` to sanitize `session_id` into a safe filename token (hashing traversal, control, overlong, or non-ASCII values inside the marker directory), claim once-per-session markers atomically with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0o600` (failing open on unwritable temp directories), fail open cleanly on malformed JSON, non-dict payloads, invalid `cwd`, and non-dict/non-string Bash inputs, and avoid misparsing here-strings, mismatched quotes, unterminated heredocs, or escaped double quotes in `_strip_literals()`, with unit and CLI tests in `tests/test_graft_grep_nudge.py` (#1740)
