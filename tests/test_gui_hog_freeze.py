@@ -938,6 +938,7 @@ def test_cli_freeze_takes_a_dash_leading_bundle_id_joined_with_equals(tmp_path):
 def test_real_tree_is_stopped_root_first_and_resumed_children_first(real):
     e = rfreeze(real, minutes=10)
     assert [p for p, s in real.ops.sent if s == signal.SIGSTOP] == [real.root] + real.kids
+    _wait(lambda: all((_state(real.ops, p) or "").startswith("T") for p in [real.root] + real.kids), "the tree to stop")
     assert all(_state(real.ops, p).startswith("T") for p in [real.root] + real.kids)   # `ps` state T on the whole tree
     assert [m["pid"] for m in e["members"]] == real.kids
     real.ops.sent.clear()
@@ -956,6 +957,7 @@ def test_real_write_ahead_record_exists_before_the_first_sigstop(real):
     real.ops.hook = look
     rfreeze(real, minutes=5)
     assert seen == [("freezing", real.root, real.kids)]
+    _wait(lambda: (_state(real.ops, real.root) or "").startswith("T"), "the root to stop")
     assert _state(real.ops, real.root).startswith("T")
 
 
@@ -971,6 +973,7 @@ def test_real_crash_after_the_root_stopped_is_recovered(real):
     with pytest.raises(Crash):
         rfreeze(real, minutes=5)
     real.ops.hook = None
+    _wait(lambda: (_state(real.ops, real.root) or "").startswith("T"), "the root to stop")
     assert _state(real.ops, real.root).startswith("T") and not _state(real.ops, real.kids[0]).startswith("T")
     g = json.loads((real.state / "gui-hog" / "frozen.json").read_text())["entries"]
     assert [x["state"] for x in g] == ["freezing"]
@@ -982,6 +985,7 @@ def test_real_crash_after_the_root_stopped_is_recovered(real):
 
 def test_real_timed_freeze_resumes_when_due_and_not_before(real):
     rfreeze(real, minutes=1, now=T0)
+    _wait(lambda: (_state(real.ops, real.root) or "").startswith("T"), "the root to stop")
     assert gf.thaw_due(real.state, ops=real.ops, now=T0 + 59)["resumed"] == [] and _state(real.ops, real.root).startswith("T")
     assert len(gf.thaw_due(real.state, ops=real.ops, now=T0 + 61)["resumed"]) == 1
     _wait(lambda: not _state(real.ops, real.root).startswith("T"), "the root to run again")
@@ -1059,7 +1063,9 @@ def test_cli_full_cycle_on_a_real_tree(real):
         pytest.skip("the load-watch launchd job is not loaded here (F8-2)")
     assert r.returncode == 0, r.stdout + r.stderr
     out = json.loads(r.stdout)
-    assert out["ok"] and out["members"] == 3 and _state(real.ops, real.root).startswith("T")
+    assert out["ok"] and out["members"] == 3
+    _wait(lambda: (_state(real.ops, real.root) or "").startswith("T"), "the root to stop")
+    assert _state(real.ops, real.root).startswith("T")
     assert out["status_item"] in ("bundle-missing", "no-gui"), out   # never the real app
     listed = json.loads(cli(real.state, "frozen", "--json").stdout)["entries"]
     assert [x["id"] for x in listed] == [out["entry"]] and listed[0]["alive"] and listed[0]["by"] == "dialog"
