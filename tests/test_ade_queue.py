@@ -4,6 +4,7 @@ Every test builds a throwaway repo directory in tmp_path (git only where a test 
 real script on it with --repo, so the checkout's own docs/queue.md and docs/queue.d/ are never touched. The last tests read
 the real repository: its fragments are valid and its docs/queue.md is what they render.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -728,3 +729,155 @@ def test_split_rejects_bad_item_bodies_before_writing_fragments(tmp_path, extra_
     assert not (repo / "docs" / "queue.d").exists()
 
 
+# ------------------------------------------------------------------ advisory citation check
+
+def test_check_doc_citations_valid_moved_missing_and_fenced(tmp_path):
+    repo = make_repo(tmp_path, {
+        "carried": [("65", "**Sixty five**"), ("121", "**One twenty one**")],
+        "done": [("34", "shipped item"), ("9", "done nine")],
+        "closed": [("9", "closed nine")],
+        "stale": [("3", "stale three")],
+    })
+    docs = repo / "docs"
+    (docs / "queue.md").write_text("Carried 999\n", encoding="utf-8")  # generated file: excluded
+    (docs / "nested").mkdir()
+    (docs / "nested" / "sub.md").write_text("Carried 888\n", encoding="utf-8")  # only direct docs/*.md
+    (docs / "notes.txt").write_text("Carried 777\n", encoding="utf-8")  # only *.md
+    (docs / "guide.md").write_text(
+        "\n".join([
+            "Valid: Carried 65, Carried #121, Done 34, Stale 3, Closed 9.",
+            "Date ignored: Done 2026-11-06.",
+            "Moved once: Carried 34.",
+            "Moved twice: Carried #9.",
+            "Missing: Carried 99.",
+            "```md",
+            "Ignored fenced: Carried 555 and Done 666.",
+            "```",
+            "~~~",
+            "Ignored tilde fenced: Stale 444.",
+            "~~~",
+            "````md",
+            "```",
+            "Still inside four-backtick fence: Closed 333.",
+            "```",
+            "````",
+            "After fence missing: Done 46.",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    _, _, items = q.load(repo)
+    warnings = q.check_doc_citations(repo, items)
+    assert warnings == sorted([
+        "docs/guide.md:3: cites Carried 34 (not in carried; found in done)",
+        "docs/guide.md:4: cites Carried 9 (not in carried; found in closed, done)",
+        "docs/guide.md:5: cites Carried 99 (not found in docs/queue.d/)",
+        "docs/guide.md:17: cites Done 46 (not found in docs/queue.d/)",
+    ])
+
+
+def test_check_doc_citations_skips_symlinks_safely(tmp_path):
+    repo = make_repo(tmp_path / "w", {"carried": [("1", "**One**")]})
+    secret = tmp_path / "secret.md"
+    secret.write_text("Carried 999 SECRET-SENTINEL\n", encoding="utf-8")
+    (repo / "docs" / "linked.md").symlink_to(secret)
+    (repo / "docs" / "real.md").write_text("Carried 1\n", encoding="utf-8")
+
+    r = run("validate", "--strict-citations", repo=repo)
+    assert r.returncode == 0, r.stderr
+    assert "SECRET-SENTINEL" not in r.stdout + r.stderr
+    assert "linked.md" not in r.stdout + r.stderr
+
+    # Pure helper also refuses symlinked docs/ without following it.
+    _, _, items = q.load(repo)
+    outside_docs = tmp_path / "outside-docs"
+    (repo / "docs").rename(outside_docs)
+    (repo / "docs").symlink_to(outside_docs)
+    (outside_docs / "outside.md").write_text("Carried 777\n", encoding="utf-8")
+    assert q.check_doc_citations(repo, items) == []
+
+
+def test_validate_citation_flags_and_default_unchanged(tmp_path):
+    repo = make_repo(tmp_path, {"carried": [("1", "**One**")], "done": [("2", "two")]})
+    (repo / "docs" / "doc.md").write_text("See Carried 2 and Carried 99.\n", encoding="utf-8")
+
+    # Default validate is completely unchanged: exit 0, no stderr.
+    r_def = run("validate", repo=repo)
+    assert r_def.returncode == 0
+    assert r_def.stdout == "ade-queue: 2 fragments valid\n"
+    assert r_def.stderr == ""
+
+    # --check-citations: exit 0, deterministic advisory warnings on stderr.
+    r_adv = run("validate", "--check-citations", repo=repo)
+    assert r_adv.returncode == 0
+    assert r_adv.stdout == "ade-queue: 2 fragments valid\n"
+    assert r_adv.stderr == (
+        "ade-queue: docs/doc.md:1: cites Carried 2 (not in carried; found in done)\n"
+        "ade-queue: docs/doc.md:1: cites Carried 99 (not found in docs/queue.d/)\n"
+        "ade-queue: 2 unresolved citation(s)\n"
+    )
+
+    # --strict-citations implies --check-citations and exits 1.
+    r_strict = run("validate", "--strict-citations", repo=repo)
+    assert r_strict.returncode == 1
+    assert r_strict.stderr == r_adv.stderr
+
+    # Clean citations pass --strict-citations with exit 0.
+    (repo / "docs" / "doc.md").write_text("See Carried 1 and Done 2.\n", encoding="utf-8")
+    r_clean = run("validate", "--strict-citations", repo=repo)
+    assert r_clean.returncode == 0 and r_clean.stderr == ""
+
+
+def test_check_doc_citations_iso_dates_and_commonmark_fences(tmp_path):
+    repo = make_repo(tmp_path, {
+        "carried": [("1", "**One**")],
+        "done": [("2", "two")],
+    })
+    (repo / "docs" / "edge.md").write_text(
+        "\n".join([
+            "Ignored year-month: Done 2026-11 and Carried 2026-01.",
+            "Ignored date: Done 2026-11-06.",
+            "Ignored timestamp: Done 2026-11-06T12:00:00Z and Done 2026-11-06Z.",
+            "Ignored range: Carried 12-34.",
+            "Valid 4-digit id: Carried 2026.",
+            "```foo```",
+            "After start-of-line inline backticks: Carried 88.",
+            "```foo`bar",
+            "After backtick-in-info line: Carried 89.",
+            "    ```",
+            "After 4-space fence still scanned: Carried 90.",
+            "    ```",
+            "   ```md",
+            "Inside 3-space fence skipped: Carried 501.",
+            "    ```",
+            "Still inside after 4-space close attempt: Carried 502.",
+            "```info",
+            "Still inside after info line: Carried 503.",
+            "```\v",
+            "Still inside after non-space/tab trailing char: Carried 504.",
+            "   ``` \t",
+            "After valid closing fence: Done 91.",
+            "~~~`backtick-ok`",
+            "Inside tilde fence with backticks skipped: Stale 505.",
+            "~~~~ \t",
+            "After longer tilde closing fence: Closed 92.",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    _, _, items = q.load(repo)
+    assert q.check_doc_citations(repo, items) == [
+        "docs/edge.md:11: cites Carried 90 (not found in docs/queue.d/)",
+        "docs/edge.md:22: cites Done 91 (not found in docs/queue.d/)",
+        "docs/edge.md:26: cites Closed 92 (not found in docs/queue.d/)",
+        "docs/edge.md:5: cites Carried 2026 (not found in docs/queue.d/)",
+        "docs/edge.md:7: cites Carried 88 (not found in docs/queue.d/)",
+        "docs/edge.md:9: cites Carried 89 (not found in docs/queue.d/)",
+    ]
+
+
+def test_read_text_refuses_fifo_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable")
+    fifo = tmp_path / "pipe.md"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError, match="not a regular file"):
+        q.read_text(fifo)
