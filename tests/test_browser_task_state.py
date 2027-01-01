@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -644,3 +645,614 @@ def test_cold_cli_poll_dry_run_creates_no_bytecode_or_changes(layout, tmp_path):
     assert payload["status"] == "dry-run" and payload["record_state"] == "pending"
     assert {str(p): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == after_track
     assert list(home.iterdir()) == []
+
+
+# --- Hardening: HOME/path, dir_fd/O_NOFOLLOW lock+IO, strict JSON, _run, validators ---
+
+
+@pytest.mark.parametrize("bad_home", [
+    "", "   ", " /example/home", "/example/home ", "relative/home",
+    "/example/../other", "/example/home\x00x", "/example/home\x1bx",
+    "/example/home\u200bx", "/example/home\u202ex", "/example/home\ud800x",
+    "/example/home\u2028x", "/example/home\u2029x",
+])
+def test_state_directory_and_entrypoints_fail_closed_on_present_invalid_home(
+    layout, monkeypatch, bad_home
+):
+    if "\x00" in bad_home or any("\ud800" <= ch <= "\udfff" for ch in bad_home):
+        monkeypatch.setattr(os, "environ", {**os.environ, "HOME": bad_home})
+    else:
+        monkeypatch.setenv("HOME", bad_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/valid/fallback")))
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        state.state_directory()
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        tracked(layout, directory=None, yes=False)
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        state.status("restrict-prs")
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        state.verify("restrict-prs", dry_run=True)
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        state.poll("restrict-prs", dry_run=True)
+
+
+def test_state_directory_uses_validated_path_home_only_when_unset(monkeypatch, tmp_path):
+    monkeypatch.delenv("HOME", raising=False)
+    fallback = tmp_path / "fallback-home"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fallback))
+    assert state.state_directory() == fallback / ".local/state/ade/browser-tasks"
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("relative/bad")))
+    with pytest.raises(tasks.BrowserTaskError, match="HOME"):
+        state.state_directory()
+
+
+@pytest.mark.parametrize("bad_path", [
+    "", "   ", " /example/dir", "/example/dir ", "~other", "~other/state",
+    "~//state", "~/\\state", "~/../escape", "/example/../escape",
+    "relative/../escape", "/example/a\x00b", "/example/a\x07b",
+    "/example/a\u202eb", "/example/a\ud800b", "/example/a\u2028b",
+    "/example/a\u2029b",
+])
+def test_user_path_validation_rejects_malformed_paths(layout, bad_path):
+    with pytest.raises(tasks.BrowserTaskError):
+        tracked(layout, directory=bad_path, yes=False)
+    with pytest.raises(tasks.BrowserTaskError):
+        tracked(layout, root=bad_path, yes=False)
+    with pytest.raises(tasks.BrowserTaskError):
+        state.status("restrict-prs", directory=bad_path)
+    with pytest.raises(tasks.BrowserTaskError):
+        state.verify("restrict-prs", directory=bad_path, dry_run=True)
+    with pytest.raises(tasks.BrowserTaskError):
+        state.poll("restrict-prs", directory=bad_path, dry_run=True)
+
+
+def test_tilde_directory_uses_validated_home(layout, monkeypatch, tmp_path):
+    home = tmp_path / "my-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    payload, rc = tracked(layout, directory="~/custom-state", yes=True)
+    assert rc == 0 and payload["state"] == "pending"
+    assert (home / "custom-state/restrict-prs.json").is_file()
+    assert state.status("restrict-prs", directory="~/custom-state")["state"] == "pending"
+
+
+def test_locked_refuses_symlinks_fifo_and_hardlinks_and_enforces_0600(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    target = tmp_path / "outside.lock"
+    target.write_text("keep")
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym-state"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(tasks.BrowserTaskError, match="symlink|unsafe"):
+        with state._locked(sym_dir / "task.json"):
+            pytest.fail("entered lock via symlinked directory")
+
+    sym_lock = state_dir / "symtask.lock"
+    sym_lock.symlink_to(target)
+    with pytest.raises(tasks.BrowserTaskError, match="lock"):
+        with state._locked(state_dir / "symtask.json"):
+            pytest.fail("entered lock via symlinked lock file")
+
+    fifo_lock = state_dir / "fifotask.lock"
+    os.mkfifo(fifo_lock)
+    with pytest.raises(tasks.BrowserTaskError, match="regular file"):
+        with state._locked(state_dir / "fifotask.json"):
+            pytest.fail("entered lock via FIFO")
+
+    hard_target = tmp_path / "shared-target"
+    hard_target.write_text("secret")
+    os.chmod(hard_target, 0o644)
+    os.link(hard_target, state_dir / "hardtask.lock")
+    with pytest.raises(tasks.BrowserTaskError, match="hard links"):
+        with state._locked(state_dir / "hardtask.json"):
+            pytest.fail("entered lock via hardlinked file")
+    assert (hard_target.stat().st_mode & 0o777) == 0o644
+
+    ok_lock = state_dir / "oktask.lock"
+    ok_lock.write_text("")
+    os.chmod(ok_lock, 0o644)
+    with pytest.raises(RuntimeError, match="boom"):
+        with state._locked(state_dir / "oktask.json"):
+            assert (ok_lock.stat().st_mode & 0o777) == 0o600
+            raise RuntimeError("boom")
+    # Lock must have been released after the exception.
+    with state._locked(state_dir / "oktask.json"):
+        pass
+
+
+def test_open_dir_nofollow_darwin_system_symlink_policy(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    closed: list[int] = []
+
+    def make_stat(mode, uid):
+        return os.stat_result((mode, 1, 1, 1, uid, 0, 0, 0, 0, 0))
+
+    class FakeOS:
+        def __init__(self, target: str, link_uid: int = 0, dir_uid: int = 0):
+            self.target = target
+            self.link_uid = link_uid
+            self.dir_uid = dir_uid
+            self.next_fd = 10
+            self.opened: list[tuple[str, int | None]] = []
+
+        def open(self, path, flags, dir_fd=None):
+            self.opened.append((path, dir_fd))
+            fd = self.next_fd
+            self.next_fd += 1
+            return fd
+
+        def lstat(self, path, dir_fd=None):
+            assert path == "var"
+            return make_stat(0o120777, self.link_uid)
+
+        def readlink(self, path, dir_fd=None):
+            assert path == "var"
+            return self.target
+
+        def fstat(self, fd):
+            return make_stat(0o040755, self.dir_uid)
+
+        def close(self, fd):
+            closed.append(fd)
+
+    good = FakeOS("private/var", link_uid=0, dir_uid=0)
+    monkeypatch.setattr(state, "os", type("OSProxy", (), {
+        **{k: getattr(os, k) for k in ("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "path", "fspath")},
+        "open": good.open, "lstat": good.lstat, "readlink": good.readlink,
+        "fstat": good.fstat, "close": good.close,
+    }))
+    fd = state._open_dir_nofollow(Path("/var/folders/demo"), create=False)
+    assert fd >= 10
+    assert [name for name, _ in good.opened] == ["/", "private", "var", "folders", "demo"]
+    good.close(fd)
+
+    for bad in (
+        FakeOS("private/var", link_uid=501, dir_uid=0),
+        FakeOS("evil/var", link_uid=0, dir_uid=0),
+        FakeOS("private/var", link_uid=0, dir_uid=501),
+    ):
+        monkeypatch.setattr(state, "os", type("OSProxy", (), {
+            **{k: getattr(os, k) for k in ("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "path", "fspath")},
+            "open": bad.open, "lstat": bad.lstat, "readlink": bad.readlink,
+            "fstat": bad.fstat, "close": bad.close,
+        }))
+        with pytest.raises(tasks.BrowserTaskError, match="untrusted"):
+            state._open_dir_nofollow(Path("/var/folders/demo"), create=False)
+
+
+def test_write_preserializes_handles_short_writes_and_cleans_up_on_base_exception(tmp_path, monkeypatch):
+    missing_dir = tmp_path / "never-created"
+    for bad in (
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"x": "\ud800"},
+        {"\udc00": "bad-key"},
+        {"nested": [{"deep": "\ud801"}]},
+    ):
+        with pytest.raises(tasks.BrowserTaskError):
+            state._write(missing_dir / "rec.json", bad)
+        assert not missing_dir.exists()
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(tasks.BrowserTaskError, match="cyclic"):
+        state._write(missing_dir / "rec.json", cyclic)
+    assert not missing_dir.exists()
+
+    state_dir = tmp_path / "state"
+    rec_path = state_dir / "rec.json"
+    real_write = os.write
+    real_fsync = os.fsync
+    fsync_calls: list[int] = []
+
+    def short_write(fd, data):
+        return real_write(fd, data[:5])
+
+    def track_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "write", short_write)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    state._write(rec_path, {"ok": True, "msg": "hello world"})
+    assert (state_dir.stat().st_mode & 0o777) == 0o700
+    assert (rec_path.stat().st_mode & 0o777) == 0o600
+    assert json.loads(rec_path.read_text(encoding="utf-8")) == {"msg": "hello world", "ok": True}
+    assert len(fsync_calls) >= 2
+
+    def interrupt_write(fd, data):
+        real_write(fd, data[:2])
+        raise KeyboardInterrupt("interrupted")
+
+    before = rec_path.read_bytes()
+    monkeypatch.setattr(os, "write", interrupt_write)
+    with pytest.raises(KeyboardInterrupt):
+        state._write(rec_path, {"ok": False})
+    assert rec_path.read_bytes() == before
+    assert [p.name for p in state_dir.iterdir()] == ["rec.json"]
+
+
+def test_track_refuses_dangling_symlink_record(layout):
+    _, directory = layout
+    directory.mkdir(mode=0o700)
+    dangling = directory / "restrict-prs.json"
+    dangling.symlink_to(directory / "does-not-exist")
+    with pytest.raises(tasks.BrowserTaskError, match="already exists"):
+        tracked(layout, runner=Mock(side_effect=AssertionError("should not register")))
+    assert dangling.is_symlink()
+
+
+def test_read_rejects_symlink_fifo_directory_and_oversized_file(layout):
+    tracked(layout)
+    _, directory = layout
+    real_rec = directory / "restrict-prs.json"
+
+    sym_rec = directory / "sym-rec.json"
+    sym_rec.symlink_to(real_rec)
+    with pytest.raises(tasks.BrowserTaskError, match="unreadable"):
+        state.status("sym-rec", directory=directory)
+
+    fifo_rec = directory / "fifo-rec.json"
+    os.mkfifo(fifo_rec)
+    with pytest.raises(tasks.BrowserTaskError, match="unreadable"):
+        state.status("fifo-rec", directory=directory)
+
+    dir_rec = directory / "dir-rec.json"
+    dir_rec.mkdir()
+    with pytest.raises(tasks.BrowserTaskError, match="unreadable"):
+        state.status("dir-rec", directory=directory)
+
+    big_rec = directory / "big-rec.json"
+    big_rec.write_bytes(b" " * (state._MAX_JSON_BYTES + 1))
+    with pytest.raises(tasks.BrowserTaskError, match="unreadable"):
+        state.status("big-rec", directory=directory)
+
+
+@pytest.mark.parametrize("raw", [
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    "1e500",
+    "-1e500",
+    '{"a": 1, "a": 2}',
+    '{"a": {"x": 1, "x": 2}}',
+    '{"\\u0061": 1, "a": 2}',
+    "[" * 65 + "]" * 65,
+    "[" * 2000 + "]" * 2000,
+    "[" + ",".join(["1"] * (state._MAX_JSON_NODES + 1)) + "]",
+    '{"s": "\ud800"}',
+    '{"s": "\\ud800"}',
+    '{"\\udc00": 1}',
+    '["\\ud801"]',
+    "1" * 4301,
+    b"\xff\xfe",
+])
+def test_strict_json_loads_rejects_malformed_and_dos_payloads(raw):
+    with pytest.raises((ValueError, TypeError)):
+        state._strict_json_loads(raw)
+
+
+def test_strict_json_loads_accepts_valid_surrogate_pair_and_depth_limit():
+    assert state._strict_json_loads('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
+    nested = "[" * 64 + "]" * 64
+    assert isinstance(state._strict_json_loads(nested), list)
+
+
+@pytest.mark.parametrize("bad_stdout", [
+    '{"full_name": "alice/project", "has_pull_requests": true, "pull_request_creation_policy": "collaborators_only", "pull_request_creation_policy": "collaborators_only"}',
+    '{"full_name": "alice/project", "has_pull_requests": true, "pull_request_creation_policy": "collaborators_only", "extra": NaN}',
+    '{"full_name": "alice/project", "has_pull_requests": true, "pull_request_creation_policy": "collaborators_only", "extra": 1e500}',
+    '{"full_name": "alice/project", "has_pull_requests": true, "pull_request_creation_policy": "collaborators_only", "extra": "\\ud800"}',
+    '{"full_name": "alice/project", "has_pull_requests": true, "pull_request_creation_policy": "collaborators_only", "extra": ' + "9" * 4301 + "}",
+])
+def test_observe_task_rejects_nonstrict_json_readbacks(layout, bad_stdout):
+    tracked(layout)
+    runner = Mock(side_effect=[subprocess.CompletedProcess([], 0, bad_stdout, "")])
+    payload, rc = state.verify("restrict-prs", directory=layout[1], runner=runner, clock=lambda: 1020)
+    assert rc == 1 and payload["state"] == "pending" and payload["observation"]["reason"] == "api-unreadable"
+
+
+def test_observe_app_and_track_reject_nonstrict_json_and_bool_spoofing(layout):
+    app_tracked(layout)
+    dup_app = '{"slug": "ade-merge-gate", "id": 123, "id": 123, "permissions": {"statuses": "write", "checks": "write", "pull_requests": "read"}}'
+    payload, rc = state.verify(
+        "create-app",
+        directory=layout[1],
+        runner=Mock(side_effect=[subprocess.CompletedProcess([], 0, dup_app, "")]),
+        clock=lambda: 1020,
+    )
+    assert rc == 1 and payload["observation"]["reason"] == "app-unreadable"
+
+    def bool_budget_runner(argv):
+        return result({
+            "name": argv[4], "owner": "alice", "state": "running", "on_expire": "notify",
+            "reg_id": "a" * 32, "checkpoint": argv[argv.index("--checkpoint") + 1],
+            "budget_s": True,
+        })
+
+    t_payload, t_rc = tracked(
+        layout, name="bool-budget", seconds=1, notify_owner="alice", runner=bool_budget_runner
+    )
+    assert t_rc == 1 and t_payload["monitoring"] == "registration-unknown"
+
+    def bool_rc_runner(argv):
+        return subprocess.CompletedProcess(argv, False, json.dumps({
+            "name": argv[4], "owner": "alice", "state": "running", "on_expire": "notify",
+            "reg_id": "a" * 32, "checkpoint": argv[argv.index("--checkpoint") + 1],
+            "budget_s": 60,
+        }), "")
+
+    t_payload2, t_rc2 = tracked(
+        layout, name="bool-rc", notify_owner="alice", runner=bool_rc_runner
+    )
+    assert t_rc2 == 1 and t_payload2["monitoring"] == "registration-unknown"
+
+
+def test_run_validates_timeout_decodes_utf8_replace_and_sanitizes_diagnostics():
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), "30"):
+        with pytest.raises(tasks.BrowserTaskError, match="timeout"):
+            state._run([sys.executable, "-c", "pass"], timeout=bad_timeout)
+
+    for bad_argv in ([], [""], ["ok\x00bad"], ["ok\x1bbad"]):
+        with pytest.raises(tasks.BrowserTaskError, match="argv"):
+            state._run(bad_argv)
+
+    script = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'ok\\xff'); "
+        "sys.stderr.buffer.write("
+        "b'\\x1b[31mred\\x1b[0m \\xc2\\x9b32mgreen\\xc2\\x9b0m ' "
+        "b'\\x1b]0;title\\x07 \\x1bP+q\\x1b\\\\ \\x1berr ' "
+        "b'\\xc2\\x85\\x00\\xe2\\x80\\x8b\\xe2\\x80\\xae\\xe2\\x80\\xa8\\xe2\\x80\\xa9 ' "
+        "b'https://" + "alice" + ":" + "s3cr3t" + "@example.com/org/repo ' "
+        "b'https://" + "alice" + ":" + "pa/ss/word" + "@example.com/org/repo ' "
+        "b'https://" + "alice" + ":" + "pass/" + "@example.com/org/repo ' "
+        "b'https://github.com/@alice/repo ' "
+        "b'https://example.com:8443/@alice/repo ' "
+        "b'https://github.com/org/repo?email=a@b.com'"
+        ")"
+    )
+    proc = state._run([sys.executable, "-I", "-c", script])
+    assert proc.stdout == "ok\ufffd"
+    assert "s3cr3t" not in proc.stderr
+    assert "pa/ss/word" not in proc.stderr
+    assert "pass/" not in proc.stderr
+    assert "https://<redacted>@example.com/org/repo" in proc.stderr
+    assert "https://github.com/@alice/repo" in proc.stderr
+    assert "https://example.com:8443/@alice/repo" in proc.stderr
+    assert "https://github.com/org/repo?email=a@b.com" in proc.stderr
+    assert "\x1b" not in proc.stderr and "\x9b" not in proc.stderr and "\x00" not in proc.stderr
+    assert "\u200b" not in proc.stderr and "\u202e" not in proc.stderr
+    assert "\u2028" not in proc.stderr and "\u2029" not in proc.stderr
+
+    timeout_arg = "https://" + "bob" + ":" + "pa/ss" + "@example.test/o/r"
+    with pytest.raises(subprocess.TimeoutExpired) as exc_info:
+        state._run(
+            [sys.executable, "-I", "-c", "import time; time.sleep(5)", timeout_arg],
+            timeout=0.1,
+        )
+    assert "pa/ss" not in str(exc_info.value.cmd)
+    assert "https://<redacted>@example.test/o/r" in str(exc_info.value.cmd)
+
+
+def test_validators_regexes_finite_time_and_argv_guards(layout):
+    assert state.NAME.pattern.startswith(r"\A") and state.NAME.pattern.endswith(r"\Z")
+    assert state.NOTIFY_OWNER.pattern.startswith(r"\A") and state.NOTIFY_OWNER.pattern.endswith(r"\Z")
+    assert state.APP_NAME.pattern.startswith(r"\A") and state.APP_NAME.pattern.endswith(r"\Z")
+
+    for bad_name in ("-lead", "a\x00b", "ok\n", "a..b"):
+        with pytest.raises(tasks.BrowserTaskError):
+            state.validate_name(bad_name)
+        with pytest.raises(tasks.BrowserTaskError):
+            state.validate_app_name(bad_name)
+
+    for bad_time in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, "100"):
+        assert state._finite_time(bad_time) is False
+
+    for bad_id in (True, False, 0, -1, 1.5, "7"):
+        with pytest.raises(tasks.BrowserTaskError):
+            state._installation_repos_argv(bad_id)
+
+    for bad_path in (
+        "", "-X", "/repos/a/b", "repos//a", "repos/../secret", "repos/a/..",
+        "repos/-a/b", "repos/a/b?x=1?y=2", "repos/a/b?x=..", "repos/a/b#frag",
+        "https://evil.example/x", "repos/a\\b", "repos/a/b\x00", "repos/a b",
+    ):
+        with pytest.raises(tasks.BrowserTaskError):
+            state._api_argv(bad_path)
+
+    with pytest.raises(tasks.BrowserTaskError):
+        state._api_argv("repos/alice/project", jq="-bad")
+    with pytest.raises(tasks.BrowserTaskError):
+        state._api_argv("repos/alice/project", jq=".[0]\x00")
+
+    for change in (
+        {"owner": "-alice"}, {"owner": "a..b"}, {"repo": "-proj"},
+        {"repo": "a..b"}, {"notify_owner": "agent..1"},
+    ):
+        with pytest.raises(tasks.BrowserTaskError):
+            tracked(layout, **change, yes=False)
+
+    tracked(layout)
+    rec_path = layout[1] / "restrict-prs.json"
+    record = json.loads(rec_path.read_text(encoding="utf-8"))
+    for mutation in (
+        {"schema_version": True},
+        {"schema_version": 1.0},
+        {"notify_owner": "agent..1"},
+        {"root": "/example/../escape"},
+        {"root": "~/relative"},
+    ):
+        bad_record = {**record, **mutation}
+        rec_path.write_text(json.dumps(bad_record), encoding="utf-8")
+        with pytest.raises(tasks.BrowserTaskError):
+            state.status("restrict-prs", directory=layout[1])
+
+    rec_path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(tasks.BrowserTaskError, match="clock"):
+        state.status("restrict-prs", directory=layout[1], clock=lambda: True)
+    with pytest.raises(tasks.BrowserTaskError, match="clock"):
+        state.poll("restrict-prs", directory=layout[1], dry_run=True, clock=lambda: float("nan"))
+
+
+def test_sanitize_diagnostic_strips_unicode_c1_and_surrogates_and_preserves_at_paths():
+    raw = (
+        "\x9b31mred\x9b0m \x9d0;title\x9cok \x90+q\x9c \x1b[33mwarn\x1b[0m \x1berr "
+        "\x85\x00\x07\u200b\u202e\ud800\u2028\u2029 "
+        + "https://" + "alice" + ":" + "pa/ss" + "@example.com/org/repo "
+        + "https://" + ":s3cr3t/pw" + "@example.com/org/repo "
+        + "https://github.com/@alice/repo "
+        + "https://example.com:8443/@alice/repo"
+    )
+    cleaned = state._sanitize_diagnostic(raw)
+    for forbidden in ("\x1b", "\x9b", "\x9d", "\x90", "\x9c", "\x85", "\x00", "\x07",
+                      "\u200b", "\u202e", "\ud800", "\u2028", "\u2029",
+                      "title", "+q", "pa/ss", "s3cr3t/pw"):
+        assert forbidden not in cleaned
+    assert "red" in cleaned and "ok" in cleaned and "warn" in cleaned and "err" in cleaned
+    assert "https://<redacted>@example.com/org/repo" in cleaned
+    assert "https://github.com/@alice/repo" in cleaned
+    assert "https://example.com:8443/@alice/repo" in cleaned
+
+
+def test_sanitize_diagnostic_url_and_query_edge_cases():
+    def u(prefix, userinfo, host_path):
+        return prefix + userinfo + "@" + host_path
+
+    # @ + / passwords must not leak intermediate host/password fragments.
+    out1 = state._sanitize_diagnostic(u("https://", "u:p@s/w", "example.test/x"))
+    assert "s/w" not in out1 and "u:p" not in out1
+    assert out1 == "https://<redacted>@example.test/x"
+
+    out2 = state._sanitize_diagnostic(u("https://", "u:p@s.com/w", "example.com/x"))
+    assert "s.com/w" not in out2 and "u:p" not in out2
+    assert out2 == "https://<redacted>@example.com/x"
+
+    # Dotted user + port, leading-zero port, and colon-less slash password.
+    assert state._sanitize_diagnostic(u("https://", "alice.smith:1234/", "example.com/path")) == "https://<redacted>@example.com/path"
+    assert state._sanitize_diagnostic(u("https://", "alice:080/", "example.com/path")) == "https://<redacted>@example.com/path"
+    assert state._sanitize_diagnostic(u("https://", "alice/secret", "example.com/x")) == "https://<redacted>@example.com/x"
+
+    # Comma/semicolon separated URLs (cred+cred and clean+cred).
+    c1 = u("https://", "u1:pw1", "a.example.test/x") + "," + u("https://", "u2:pw2", "b.example.test/y")
+    cleaned_c1 = state._sanitize_diagnostic(c1)
+    assert "pw1" not in cleaned_c1 and "pw2" not in cleaned_c1
+    assert "https://<redacted>@a.example.test/x,https://<redacted>@b.example.test/y" == cleaned_c1
+
+    c2 = "https://example.com/clean;" + u("https://", "u2:pw2", "example.test/y")
+    assert state._sanitize_diagnostic(c2) == "https://example.com/clean;https://<redacted>@example.test/y"
+
+    # Nested URLs in path, underscore prefix, and query parameter.
+    n1 = "proxy/" + u("https://", "u:p/w", "example.test/x")
+    assert state._sanitize_diagnostic(n1) == "proxy/https://<redacted>@example.test/x"
+
+    n2 = u("https://", "outer:pw1", "example.com/go_") + u("https://", "inner:pw2", "example.test/x")
+    cleaned_n2 = state._sanitize_diagnostic(n2)
+    assert "pw1" not in cleaned_n2 and "pw2" not in cleaned_n2
+    assert cleaned_n2 == "https://<redacted>@example.com/go_https://<redacted>@example.test/x"
+
+    n3 = "https://example.com/r?next=" + u("https://", "bob:pw2", "example.test/x") + "&token=SEC123"
+    cleaned_n3 = state._sanitize_diagnostic(n3)
+    assert "pw2" not in cleaned_n3 and "SEC123" not in cleaned_n3
+    assert cleaned_n3 == "https://example.com/r?next=https://<redacted>@example.test/x&token=<redacted>"
+
+    # Query secrets including percent-encoded keys.
+    assert state._sanitize_diagnostic("https://example.com/x?access_token=SEC1") == "https://example.com/x?access_token=<redacted>"
+    assert state._sanitize_diagnostic("https://example.com/x?token=SEC2") == "https://example.com/x?token=<redacted>"
+    assert state._sanitize_diagnostic("https://example.com/x?access%5Ftoken=SEC3") == "https://example.com/x?access%5Ftoken=<redacted>"
+
+    # Preserve clean IPv6 and single-label host:port @user paths.
+    assert state._sanitize_diagnostic("https://[::1]:8080/@alice/repo") == "https://[::1]:8080/@alice/repo"
+    assert state._sanitize_diagnostic("https://intranet:8080/@alice/repo") == "https://intranet:8080/@alice/repo"
+    assert state._sanitize_diagnostic(u("https://", "u:p", "example.com/@alice/repo")) == "https://<redacted>@example.com/@alice/repo"
+
+    # Truncated credential spanning _MAX_DIAGNOSTIC_SCAN must not leak.
+    long_cred = "https://" + "alice" + ":" + "s" * (state._MAX_DIAGNOSTIC_SCAN + 100) + "@example.com/x"
+    assert "sss" not in state._sanitize_diagnostic(long_cred)
+
+
+def test_strip_ansi_edge_cases_and_linear_timing():
+    assert state._strip_ansi("\x1b7") == ""
+    assert state._strip_ansi("\x1b/def") == "ef"
+    assert state._strip_ansi("\x1b !b") == ""
+    assert state._strip_ansi("\x1b[123") == ""
+    assert state._strip_ansi("\x9b123") == ""
+    assert state._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert state._strip_ansi("\x1b]0;line1\nline2\x07ok") == "ok"
+    assert state._strip_ansi("\x1bPline1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1bXline1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1b^line1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1b_line1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x98line1\nline2\x9cok") == "ok"
+    assert state._strip_ansi("\x9eline1\nline2\x9cok") == "ok"
+    assert state._strip_ansi("\x9fline1\nline2\x9cok") == "ok"
+
+    # Sanity guard against quadratic regressions on adversarial inputs.
+    for payload in (
+        "a" * 50_000,
+        "a" * 66_000,
+        ("\x1b " * 25_000),
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+    ):
+        t0 = time.monotonic()
+        state._sanitize_diagnostic(payload)
+        assert time.monotonic() - t0 < 1.0
+
+
+def test_open_dir_nofollow_rejects_raw_parent_traversal():
+    for bad in (Path("/example/../etc"), Path("a/../b"), Path("/example\\..\\etc")):
+        with pytest.raises(tasks.BrowserTaskError, match="invalid directory path"):
+            state._open_dir_nofollow(bad, create=False)
+
+
+def test_strict_json_loads_prescans_before_calling_json_loads(monkeypatch):
+    def forbid_loads(*args, **kwargs):
+        raise AssertionError("json.loads must not be called for pre-scan-rejected payloads")
+
+    monkeypatch.setattr(json, "loads", forbid_loads)
+    for bad in ("[], " * 100_005, "[" * 65 + "]" * 65, "1" * 4301):
+        with pytest.raises(ValueError):
+            state._strict_json_loads(bad)
+
+
+def test_rc_ok_rejects_float_zero_and_validators_reject_subclasses(layout, monkeypatch):
+    class StrSub(str):
+        pass
+
+    class IntSub(int):
+        pass
+
+    assert state._is_positive_int(IntSub(1)) is False
+    with pytest.raises(TypeError):
+        state._strict_json_loads(StrSub("{}"))
+    with pytest.raises(tasks.BrowserTaskError, match="argv"):
+        state._run([StrSub(sys.executable), "-c", "pass"])
+    with pytest.raises(tasks.BrowserTaskError, match="timeout"):
+        state._run([sys.executable, "-c", "pass"], timeout=IntSub(5))
+
+    tracked(layout)
+
+    def float_rc_runner(argv):
+        return subprocess.CompletedProcess(argv, 0.0, json.dumps({
+            "name": argv[4], "owner": "alice", "state": "running", "on_expire": "notify",
+            "reg_id": "a" * 32, "checkpoint": argv[argv.index("--checkpoint") + 1],
+            "budget_s": 60,
+        }), "")
+
+    t_payload, t_rc = tracked(layout, name="float-rc", notify_owner="alice", runner=float_rc_runner)
+    assert t_rc == 1 and t_payload["monitoring"] == "registration-unknown"
+
+    v_runner = Mock(side_effect=[subprocess.CompletedProcess([], 0.0, json.dumps(proof()), "")])
+    v_payload, v_rc = state.verify("restrict-prs", directory=layout[1], runner=v_runner, clock=lambda: 1020)
+    assert v_rc == 1 and v_payload["state"] == "pending" and v_payload["observation"]["reason"] == "api-unreadable"
+
+    rec_path = layout[1] / "restrict-prs.json"
+    record = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_path.write_text(json.dumps({**record, "schema_version": 1}), encoding="utf-8")
+    monkeypatch.setattr(state, "_strict_json_loads", lambda raw, **kw: {**record, "schema_version": IntSub(1)})
+    with pytest.raises(tasks.BrowserTaskError, match="identity/schema"):
+        state._read(rec_path, "restrict-prs")
