@@ -28,7 +28,8 @@ BIN = Path(__file__).resolve().parent
 LABEL = "com.djbclark.load-watch"
 ISSUE = "https://github.com/frdminc/djbclark-ade/issues/1412"
 RELEASE = "https://api.github.com/repos/frdminc/sudo-secretspec/releases/latest"
-CORE_PROVIDERS = {"antigravity", "claude", "claude-mit", "codex", "pi"}
+# claude-mit retired 2026-12-31 (PR #2012); omit from core fleet parity checks.
+CORE_PROVIDERS = {"antigravity", "claude", "codex", "pi"}
 COORD_REQUIRED_PACKAGES = (
     "@nats-io/jetstream",
     "@nats-io/nats-core",

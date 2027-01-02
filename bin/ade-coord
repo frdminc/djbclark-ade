@@ -40,12 +40,17 @@ CoordinationError = _coord().CoordinationError
 FleetConflict = _coord().FleetConflict
 try:
     command = " ".join(sys.argv[1:])
-    if len(sys.argv) != 3 and command not in _coord().FLEET_RUNTIME_COMMANDS:
+    coord_mod = _coord()
+    if len(sys.argv) != 3 and command not in coord_mod.FLEET_RUNTIME_COMMANDS:
         raise CoordinationError("COMMAND_PAIR_REQUIRED")
+    if command not in coord_mod.CLI_COMMANDS:
+        raise CoordinationError("INVALID_COMMAND")
     try:
-        if command in ("inbox pull", "peer-message pull"):
+        if command in coord_mod.NO_STDIN_DEFAULT_COMMANDS:
             payload = "" if sys.stdin.isatty() else sys.stdin.read()
             request = json.loads(payload) if payload.strip() else {}
+        elif sys.stdin.isatty():
+            raise CoordinationError("STDIN_JSON_REQUIRED")
         else:
             request = json.load(sys.stdin)
     except json.JSONDecodeError:
@@ -121,6 +126,10 @@ except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes
             details["role_id"] = error.role_id
         if getattr(error, "message_id", None):
             details["message_id"] = error.message_id
+    if code == "STDIN_JSON_REQUIRED":
+        details["hint"] = f"Pipe a JSON object on stdin (e.g. echo '{{}}' | ade-coord {command})."
+    elif code == "INVALID_COMMAND":
+        details["hint"] = "Unknown ade-coord command; pass a valid '<resource> <action>' command pair."
     if sys.argv[1:] in (["inbox", "pull"], ["peer-message", "pull"]):
         if code == "ROLE_ID_REQUIRED":
             details["hint"] = 'Run from the enrolled lead session or pipe JSON with "role_id".'

@@ -1,0 +1,3 @@
+### Fixed
+- `bin/ade-coord` now validates the command pair against `ade_coord.CLI_COMMANDS` before reading stdin and fails closed with `STDIN_JSON_REQUIRED` (instead of blocking forever on `json.load(sys.stdin)`) when invoked on an interactive TTY without piped JSON; no-argument read commands (`daemon stats`, `fleet doctor`, `clip doctor`, `outbox status`, `fleet {health,lease,lead} list`, `inbox pull`, `peer-message pull`) default to `{}` on a TTY (#2023).
+- Removed retired `claude-mit` (PR #2012) from `bin/ade_fleet_doctor.py` `CORE_PROVIDERS` so `ade-fleet doctor` no longer emits a stale `fleet.provider_parity` finding for hosts without `claude-mit` (#2023).

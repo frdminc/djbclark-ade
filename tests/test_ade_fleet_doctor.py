@@ -836,3 +836,18 @@ def test_coord_deps_respects_paseo_home_disabled_and_untrusted_config(monkeypatc
     (custom / "config.json").unlink()
     (custom / "config.json").symlink_to(real_cfg)
     assert doctor.configured_coord_runtime_root(tmp_path) is None
+
+
+def test_core_providers_excludes_retired_claude_mit(config, monkeypatch, tmp_path):
+    assert "claude-mit" not in doctor.CORE_PROVIDERS
+    monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
+    monkeypatch.setattr(
+        state,
+        "read_local_beacon",
+        lambda **_: beacon("local", providers={"antigravity", "claude", "codex", "pi"}),
+    )
+    monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    assert not any(item.cause.startswith("fleet.provider_parity.") for item in found)

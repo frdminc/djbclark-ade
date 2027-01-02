@@ -42,6 +42,50 @@ FLEET_RUNTIME_COMMANDS = frozenset({
     "fleet lead get", "fleet lead cas", "fleet lead list",
 })
 
+CALL_COMMANDS = frozenset({
+    "role get", "role create", "role transition", "role transfer", "role recover-transfer", "role retire",
+    "role enroll", "role update-policy", "role assign-worker", "role bind-resources",
+    "alias get", "alias bind", "assignment get", "assignment bind", "assignment rounds", "assignment unresolved", "receipt status", "claim get", "claim bind",
+    "report publish", "report buffer", "report flush", "report status",
+    "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
+    "peer-message send", "peer-message status", "peer-message list", "peer-message list-meta", "peer-message pull", "peer-message ack",
+    "outbox status", "outbox reconcile",
+    "operation intent", "operation inspect", "operation reconcile",
+    "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
+    "artifact read", "artifact upload", "doctor check", "broker provision", "daemon stats",
+    "broker provision-fleet", "fleet doctor", *FLEET_RUNTIME_COMMANDS,
+    "broker provision-clip", "clip doctor", *CLIP_RUNTIME_COMMANDS,
+})
+
+CLI_ONLY_COMMANDS = frozenset({
+    "agent relationships",
+    "handoff transfer",
+    "role voluntary-retire",
+    "role recover",
+    "wake status",
+    "wake reconcile",
+    "artifact materialize",
+    "job run",
+    "job inspect",
+    "job reconcile",
+    "job bind",
+    "job complete",
+})
+
+CLI_COMMANDS = CALL_COMMANDS | CLI_ONLY_COMMANDS
+
+NO_STDIN_DEFAULT_COMMANDS = frozenset({
+    "inbox pull",
+    "peer-message pull",
+    "daemon stats",
+    "fleet doctor",
+    "clip doctor",
+    "fleet health list",
+    "fleet lease list",
+    "fleet lead list",
+    "outbox status",
+})
+
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_ENV = "ADE_COORD_BUNDLE_ROOT"
 DEFAULT_BUNDLE = Path(".local/share/djbclark-ade/coord/current")
@@ -464,21 +508,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         raise CoordinationError("EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED")
     if not _retirement_proof and (command in ("role transfer", "role recover-transfer", "role retire") or (command == "role transition" and (request.get("state") != "draining" or "voluntary_retirement" in request))):
         raise CoordinationError("RESOURCE_RETIREMENT_PROOF_REQUIRED")
-    allowed = {
-        "role get", "role create", "role transition", "role transfer", "role recover-transfer", "role retire",
-        "role enroll", "role update-policy", "role assign-worker", "role bind-resources",
-        "alias get", "alias bind", "assignment get", "assignment bind", "assignment rounds", "assignment unresolved", "receipt status", "claim get", "claim bind",
-        "report publish", "report buffer", "report flush", "report status",
-        "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
-        "peer-message send", "peer-message status", "peer-message list", "peer-message list-meta", "peer-message pull", "peer-message ack",
-        "outbox status", "outbox reconcile",
-        "operation intent", "operation inspect", "operation reconcile",
-        "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
-        "artifact read", "artifact upload", "doctor check", "broker provision", "daemon stats",
-        "broker provision-fleet", "fleet doctor", *FLEET_RUNTIME_COMMANDS,
-        "broker provision-clip", "clip doctor", *CLIP_RUNTIME_COMMANDS,
-    }
-    if command not in allowed:
+    if command not in CALL_COMMANDS:
         raise CoordinationError("INVALID_COMMAND")
     offline = {"report buffer", "outbox status", "operation intent", "operation inspect", "operation reconcile"}
     long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "broker provision-clip", "inbox pull", "inbox ack", "peer-message pull", "peer-message ack"}
